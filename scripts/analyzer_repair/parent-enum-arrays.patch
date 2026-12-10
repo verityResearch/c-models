@@ -1,0 +1,338 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -68,12 +68,15 @@
+         self.records = {}
+         self.aliases = {}
+         self.constants = {}
++        self.enums = {}
+ 
+ 
+ INTEGER_KINDS = ('int', 'long')
+ UNSIGNED_LIMITS = {'unsigned int':(0,2**32-1), 'unsigned long':(0,2**64-1),
+                    'unsigned long long':(0,2**64-1), 'size_t':(0,2**64-1)}
+ NUMERIC_KINDS = (*INTEGER_KINDS, *UNSIGNED_LIMITS)
++SCALAR_BYTES = {'char':1,'int':4,'unsigned int':4,'long':8,'unsigned long':8,
++                'unsigned long long':8,'size_t':8}
+ 
+ 
+ def bounded(kind, low, high, *, ub=False):
+@@ -144,8 +147,7 @@
+     from pycparser import CParser, c_ast
+     if len(code) > 65536 or '#' in code:
+         raise Unsupported('requires bounded compiler-active text')
+-    # Parsing aid only. size_t values are separately restricted above; this
+-    # synthetic declaration is not used to infer the compiler's actual width.
++    # Parsing aid for the explicitly qualified LP64 lane, not width inference.
+     tree = CParser().parse('typedef unsigned long size_t;\n' + code)
+     functions = FunctionTable()
+     for node in tree.ext[1:]:
+@@ -153,7 +155,10 @@
+                 and isinstance(node.type,c_ast.Enum) and node.type.values):
+             if node.quals or node.storage or node.funcspec:
+                 raise Unsupported('decorated enum definition')
++            if node.type.name in functions.enums or node.type.name in functions.records:
++                raise Unsupported('duplicate enum or record tag')
+             next_value=0
++            enum_values=[]
+             for item in node.type.values.enumerators:
+                 if item.name in functions.constants or item.name in functions or item.name in functions.aliases:
+                     raise Unsupported('duplicate enum identifier')
+@@ -176,7 +181,12 @@
+                 else:
+                     value=bounded('int',next_value,next_value)
+                 functions.constants[item.name]=value
++                enum_values.append(value.low)
+                 next_value=value.low+1
++            if node.type.name:
++                # GCC13 LP64, without short/packed enums: object type differs
++                # from the enumerator constants, which remain int in C11.
++                functions.enums[node.type.name]='int' if min(enum_values)<0 else 'unsigned int'
+             continue
+         if isinstance(node,c_ast.Typedef):
+             if (node.quals or node.storage!=['typedef'] or not isinstance(node.type,c_ast.TypeDecl)
+@@ -186,13 +196,13 @@
+             target=node.type.type
+             if isinstance(target,c_ast.Struct) and target.name:
+                 if target.decls:
+-                    if target.name in functions.records:
++                    if target.name in functions.records or target.name in functions.enums:
+                         raise Unsupported('duplicate typedef record')
+                     functions.records[target.name]=target
+                 if target.name not in functions.records:
+                     raise Unsupported('incomplete typedef record')
+                 kind='record:global:'+target.name
+-            elif isinstance(target,c_ast.IdentifierType):
++            elif isinstance(target,(c_ast.IdentifierType,c_ast.Enum)):
+                 kind=StateProof(functions).type_names(node.type)
+             else:
+                 raise Unsupported('unsupported typedef target')
+@@ -200,7 +210,8 @@
+             continue
+         if (isinstance(node,c_ast.Decl) and node.name is None
+                 and isinstance(node.type,c_ast.Struct) and node.type.name and node.type.decls):
+-            if node.quals or node.storage or node.funcspec or node.type.name in functions.records:
++            if (node.quals or node.storage or node.funcspec or node.type.name in functions.records
++                    or node.type.name in functions.enums):
+                 raise Unsupported('duplicate or decorated record definition')
+             functions.records[node.type.name] = node.type
+             continue
+@@ -272,6 +283,13 @@
+ 
+     def type_names(self, typ):
+         ast = self.ast
++        if isinstance(typ,ast.TypeDecl) and isinstance(typ.type,ast.Enum):
++            local=f'record:{self.stack[-1]}:{typ.type.name}' if self.stack else ''
++            if (typ.quals not in ([],['const']) or typ.type.values is not None
++                    or local in self.record_definitions
++                    or typ.type.name not in getattr(self.functions,'enums',{})):
++                raise Unsupported('unknown, inline or shadowed enum type')
++            return self.functions.enums[typ.type.name]
+         if isinstance(typ,ast.TypeDecl) and isinstance(typ.type,ast.Struct):
+             if typ.quals or typ.type.decls:
+                 raise Unsupported('qualified or inline record type')
+@@ -329,7 +347,7 @@
+                 if field.bitsize is not None or field.name in {n for n,_ in fields}:
+                     raise Unsupported('bitfield or duplicate record member')
+                 member_kind = self.scalar_type(field)
+-                if member_kind not in (*INTEGER_KINDS,'size_t'):
++                if member_kind not in NUMERIC_KINDS:
+                     raise Unsupported('unsupported record member type')
+                 fields.append((field.name,Uninit(member_kind)))
+             self.record_layouts[kind] = tuple(fields)
+@@ -476,20 +494,25 @@
+         if isinstance(node, ast.UnaryOp) and node.op == 'sizeof':
+             if isinstance(node.expr, ast.Typename):
+                 kind = self.type_names(node.expr.type)
+-                size = {'int':4,'long':8,'size_t':8}.get(kind)
++                size = SCALAR_BYTES.get(kind)
+                 if size:
+                     return self.value('size_t',size,size)
+             if (isinstance(node.expr, ast.UnaryOp) and node.expr.op == '*'
+                     and isinstance(node.expr.expr, ast.ID)):
+                 value = env.get(node.expr.expr.name)
+                 if isinstance(value, PointerState) or isinstance(value, Array) and value.heap:
+-                    size = {'int':4,'long':8}.get(value.kind)
++                    size = SCALAR_BYTES.get(value.kind)
+                     if size:
+                         return self.value('size_t',size,size)
+             if isinstance(node.expr, ast.ID):
+                 array = env.get(node.expr.name)
+-                if isinstance(array, Array) and array.kind == 'char':
+-                    return self.value('size_t', len(array.cells), len(array.cells))
++                parameters=self.functions[self.stack[-1]].decl.type.args.params if self.stack else []
++                borrowed=any(p.name==node.expr.name and isinstance(p.type,ast.PtrDecl) for p in parameters)
++                if isinstance(array,PointerState) or isinstance(array,Array) and (array.heap or borrowed):
++                    return self.value('size_t',8,8)
++                if isinstance(array, Array) and array.kind in SCALAR_BYTES:
++                    size=len(array.cells)*SCALAR_BYTES[array.kind]
++                    return self.value('size_t',size,size)
+             raise Unsupported('unsupported sizeof operand')
+         if isinstance(node, ast.UnaryOp) and node.op in ('+', '-', '!', '~'):
+             value = ev(node.expr)
+@@ -693,11 +716,11 @@
+         if (node.quals or node.storage or node.funcspec or node.type.dim_quals
+                 or not isinstance(node.type.dim, ast.Constant)
+                 or not isinstance(node.type.type, ast.TypeDecl) or node.type.type.quals
+-                or not isinstance(node.type.type.type, (ast.IdentifierType,ast.Struct))):
++                or not isinstance(node.type.type.type, (ast.IdentifierType,ast.Struct,ast.Enum))):
+             raise Unsupported('unsupported array declaration')
+         kind = ('char' if isinstance(node.type.type.type,ast.IdentifierType)
+                 and node.type.type.type.names == ['char'] else self.type_names(node.type.type))
+-        if kind not in ('int','char') and not kind.startswith('record:'):
++        if kind not in (*NUMERIC_KINDS,'char') and not kind.startswith('record:'):
+             raise Unsupported('unsupported array element')
+         extent = self.expr(node.type.dim, env)
+         if extent.low != extent.high or not 1 <= extent.low <= MAX_ARRAY:
+@@ -710,12 +733,13 @@
+         if node.init is not None:
+             if not isinstance(node.init, ast.InitList) or len(node.init.exprs) > len(cells):
+                 raise Unsupported('unsupported initializer')
+-            cells = [bounded('int', 0, 0)] * len(cells)
++            cell_kind='int' if kind=='char' else kind
++            cells = [bounded(cell_kind, 0, 0)] * len(cells)
+             for index, item in enumerate(node.init.exprs):
+                 value = self.expr(item, env)
+                 if kind == 'char' and not -128 <= value.low <= value.high <= 127:
+                     raise Unsupported('char conversion outside portable range')
+-                cells[index] = self.value('int', value.low, value.high)
++                cells[index] = self.value(cell_kind, value.low, value.high)
+         env[node.name] = Array(tuple(cells), kind)
+ 
+     def format_declaration(self, node, env):
+@@ -806,7 +830,7 @@
+             if kind == 'char' and not -128 <= value.low <= value.high <= 127:
+                 raise Unsupported('char conversion outside portable range')
+             if not kind.startswith('record:'):
+-                value = self.value('int', value.low, value.high)
++                value = self.value('int' if kind=='char' else kind, value.low, value.high)
+             cells = list(cells)
+             for index in range(low, high + 1):
+                 # Non-singleton writes cannot establish initialization and
+@@ -1001,12 +1025,25 @@
+                 if node.init is None:
+                     env[node.name] = Uninit(kind)
+                 else:
+-                    value = self.expr(node.init, env)
++                    init=node.init
++                    if (isinstance(init,ast.ArrayRef) and isinstance(init.subscript,ast.UnaryOp)
++                            and init.subscript.op in ('++','--','p++','p--')
++                            and isinstance(init.subscript.expr,ast.ID)):
++                        # This entire initializer is one indexed read; no
++                        # competing operand can observe the index update.
++                        index=init.subscript.expr
++                        update=ast.UnaryOp(init.subscript.op,index)
++                        if not init.subscript.op.startswith('p'):self.statement(update,env)
++                        value=self.expr(ast.ArrayRef(init.name,index),env)
++                        if init.subscript.op.startswith('p'):self.statement(update,env)
++                    else:
++                        value = self.expr(init, env)
+                     env[node.name] = self.value(kind, value.low, value.high)
+             return [env], []
+         if isinstance(node, ast.UnaryOp) and node.op in ('++', 'p++', '--', 'p--'):
+             if not isinstance(node.expr, ast.ID):
+-                raise Unsupported('indirect increment')
++                op='+=' if '+' in node.op else '-='
++                return self.statement(ast.Assignment(op,node.expr,ast.Constant('int','1')),env)
+             value = self.read(node.expr.name, env)
+             delta = 1 if '+' in node.op else -1
+             env[node.expr.name] = self.value(value.kind, value.low + delta, value.high + delta, ub=True)
+--- forced_edge_graph.py
++++ forced_edge_graph.py
+@@ -95,7 +95,7 @@
+             if field.bitsize is not None or field.name in dict(fields) or field.quals or self.pointee_const(field.type):
+                 raise s.Unsupported('graph bitfield or duplicate member')
+             typ=self.scalar_type(field)
+-            if typ not in (*s.INTEGER_KINDS,'size_t') and not typ.startswith('ptr:record:'):
++            if typ not in s.NUMERIC_KINDS and not typ.startswith('ptr:record:'):
+                 raise s.Unsupported('unsupported graph member')
+             fields.append((field.name,s.Uninit(typ)))
+         return s.Record(kind,tuple(fields))
+@@ -138,6 +138,9 @@
+ 
+     def expr(self,node,env,depth=0):
+         a=self.ast
++        if (isinstance(node,a.UnaryOp) and node.op=='sizeof' and isinstance(node.expr,a.ID)
++                and isinstance(env.get(node.expr.name),Ref)):
++            return self.value('size_t',8,8)
+         if self.null_constant(node):
+             # Plain integer zero remains an integer except in pointer conversion.
+             if isinstance(node,a.Cast):
+--- test_v6.py
++++ test_v6.py
+@@ -231,7 +231,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 258
++    assert len(complete) == 259
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+--- test_format_summary.py
++++ test_format_summary.py
+@@ -24,7 +24,7 @@
+             assert all(cell is None for cell in p['b'].cells[len(expected):])
+ 
+ def test_sizeof_does_not_evaluate_or_infer_unsupported_types():
+-    assert prove('int f(int x) { int a[3]; return (int)sizeof a; }','f') is None
++    assert prove('int f(int x) { int a[3]; return (int)sizeof a; }','f')['return_bounds']==[12,12]
+ 
+ def test_negative_decimal_values_preserve_minus_character():
+     code = 'int f(int x) { char b[8]; int n=snprintf(b,sizeof b,"%d",-123); if(n<0) return 0; return b[0]; }'
+--- /dev/null
++++ test_enum_arrays.py
+@@ -0,0 +1,80 @@
++import pytest
++from test_state_proof import prove
++from test_v6 import evidence
++
++
++@pytest.mark.parametrize('code,expected', [
++    ('enum E{A=0,B=3};int f(int x){enum E e=B;return e;}',3),
++    ('enum E{A=0,B=3};int f(int x){enum E e=(enum E)-1;e++;return e;}',0),
++    ('enum E{A=-1,B=3};int f(int x){enum E e=A;return e<0;}',1),
++    ('enum E{A=0,B=3};int f(int x){enum E e=1;return -1<e;}',0),
++    ('enum E{A=0,B=3};typedef enum E T;int f(int x){T e=B;return e;}',3),
++    ('enum E{A=0,B=3};struct R{enum E e;};int f(int x){struct R r;r.e=B;return r.e;}',3),
++    ('enum E{A=0,B=3};int f(int x){enum E a[2]={A,B};return a[1];}',3),
++    ('int f(int x){unsigned a[1]={0xffffffffu};a[0]++;return a[0];}',0),
++    ('int f(int x){unsigned a[1]={0xffffffffu};a[0]+=1;return a[0];}',0),
++    ('int f(int x){unsigned long a[1]={0xffffffffffffffffUL};a[0]+=1;return a[0];}',0),
++    ('int f(int x){long a[2]={2147483648L,0};a[1]=a[0];return a[1]==2147483648L;}',1),
++    ('int f(int x){long a[3]={2147483648L};return a[1]==0L;}',1),
++    ('int f(int x){size_t a[1]={-1};a[0]+=1;return a[0];}',0),
++    ('int f(int x){long a[3];return sizeof(a);}',24),
++    ('enum E{A=0,B=3};int f(int x){return sizeof(enum E);}',4),
++])
++def test_enum_and_wide_array_semantics(code,expected):
++    assert prove(code,'f')['return_bounds']==[expected,expected]
++
++
++@pytest.mark.parametrize('code', [
++    'enum E{A=0};enum E{B=1};int f(int x){return A;}',
++    'enum E{A=0};struct E{int x;};int f(int x){return A;}',
++    'struct E{int x;};enum E{A=0};int f(int x){return A;}',
++    'enum E{A=-1};int f(int x){enum E e=2147483647;e++;return e;}',
++    'enum E{A=0};int f(int x){enum E e=(enum E)-1;return e;}',
++    'int f(int x){long a[1]={9223372036854775807L};a[0]+=1;return 0;}',
++    'int f(int x){long a[1];return a[0];}',
++    'int f(int x){long a[1]={0};return a[1];}',
++])
++def test_enum_and_array_invalid_or_unqualified_paths(code):
++    assert prove(code,'f') is None
++
++
++@pytest.mark.parametrize('index,start,expected', [('--i',2,22),('i--',1,22),('++i',0,22),('i++',0,11)])
++def test_array_initializer_index_update_once(index,start,expected):
++    code=f'int f(int x){{long a[2]={{11,22}};size_t i={start};long value=a[{index}];return value;}}'
++    assert prove(code,'f')['return_bounds']==[expected,expected]
++
++
++@pytest.mark.parametrize('index,start', [('--i',0),('++i',1),('i++',2)])
++def test_bad_array_initializer_index(index,start):
++    code=f'int f(int x){{long a[2]={{11,22}};size_t i={start};long value=a[{index}];return value;}}'
++    assert prove(code,'f') is None
++
++
++def test_actual_enum_stack_machine():
++    code=evidence('c36c3e65c856')
++    assert prove(code,'f_79410')['return_bounds']==[-1,53]
++    assert prove(code.replace('free_prog_79410(head);',';'),'f_79410') is None
++    assert prove(code.replace('size_t sp = 0;','size_t sp = 17;'),'f_79410') is None
++
++
++def test_wide_storage_preserves_small_value_type_in_mixed_comparison():
++    code='int f(int x){unsigned long a[2]={1,0};return -1L<a[0];}'
++    assert prove(code,'f')['return_bounds']==[0,0]
++    code='int f(int x){long a[2]={-1,0};return a[0]<1u;}'
++    assert prove(code,'f')['return_bounds']==[1,1]
++
++
++def test_index_update_is_not_generalized_to_unsequenced_expression():
++    code='int f(int x){int a[2]={11,22};int i=0;int v=a[i++]+i;return v;}'
++    assert prove(code,'f') is None
++
++
++def test_sizeof_allocated_buffer_is_pointer_size_not_allocation_size():
++    code='int f(int x){int *p=malloc(4*sizeof(int));int n=sizeof p;if(p!=0)free(p);return n;}'
++    assert prove(code,'f')['return_bounds']==[8,8]
++    graph='struct N{int v;struct N *next;};int f(int x){struct N *p=malloc(sizeof *p);int n=sizeof p;if(p)free(p);return n;}'
++    assert prove(graph,'f')['return_bounds']==[8,8]
++    borrowed='static int length(const int *p){return sizeof p;}int f(int x){int a[5];int n=length(a);return n;}'
++    assert prove(borrowed,'f')['return_bounds']==[8,8]
++    local=borrowed.replace('return sizeof p;','int a[5];return sizeof a;')
++    assert prove(local,'f')['return_bounds']==[20,20]
+--- /dev/null
++++ enum_reference.c
+@@ -0,0 +1,11 @@
++/* Trusted GCC13 LP64 compile-only type qualification, not corpus execution. */
++#include <limits.h>
++enum Positive { ZERO=0, THREE=3 };
++enum Negative { MINUS=-1, PLUS=3 };
++_Static_assert(sizeof(enum Positive)==4 && sizeof(enum Negative)==4,"enum width");
++_Static_assert(_Generic((enum Positive)0,unsigned int:1,default:0),"nonnegative enum unsigned");
++_Static_assert(_Generic((enum Negative)0,int:1,default:0),"negative enum signed");
++_Static_assert(_Generic(THREE,int:1,default:0),"enumerators remain int");
++_Static_assert((enum Positive)-1==UINT_MAX,"enum unsigned conversion");
++_Static_assert(sizeof(long[3])==24,"LP64 long array");
++_Static_assert(sizeof(int*)==8 && sizeof(void*)==8,"LP64 object pointers");

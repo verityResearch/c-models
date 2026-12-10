@@ -1,0 +1,18 @@
+[Unit]
+Description=llama.cpp nomic-embed-text-v2 (hp, serves maple over the wired 192.0.2.1/24 link)
+After=network-online.target
+ConditionPathExists=%h/.local/share/localAgent/models/nomic-embed-text-v2-moe-q8_0.gguf
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/localAgent
+Environment=CUDA_VISIBLE_DEVICES=0
+Restart=on-failure
+RestartSec=10
+UMask=0077
+ExecStart=%h/.local/share/localAgent/runtime/llama.cpp-b10950/build-localAgent-cuda13.4/bin/llama-server --model %h/.local/share/localAgent/models/nomic-embed-text-v2-moe-q8_0.gguf --alias nomic-embed-text-v2 --host 192.0.2.2 --port 18083 --api-key-file %h/.config/modelwire/hp-embed.key --embeddings --ctx-size 2048 --parallel 1 --n-gpu-layers 999
+StandardOutput=append:%h/.local/share/localAgent/logs/llama-server-embed.log
+StandardError=append:%h/.local/share/localAgent/logs/llama-server-embed.log
+
+[Install]
+WantedBy=default.target

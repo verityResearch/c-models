@@ -1,0 +1,622 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -71,13 +71,14 @@
+ 
+ 
+ INTEGER_KINDS = ('int', 'long')
+-UNSIGNED_LIMITS = {'unsigned long':(0,2**64-1), 'unsigned long long':(0,2**64-1)}
++UNSIGNED_LIMITS = {'unsigned int':(0,2**32-1), 'unsigned long':(0,2**64-1),
++                   'unsigned long long':(0,2**64-1), 'size_t':(0,2**64-1)}
++NUMERIC_KINDS = (*INTEGER_KINDS, *UNSIGNED_LIMITS)
+ 
+ 
+ def bounded(kind, low, high, *, ub=False):
+-    # The pinned Linux size_t carrier stays in a bounded nonwrapping subset.
+-    # Exceeding that modeling limit is not evidence of undefined behavior.
+-    limits = (0, 65535) if kind == 'size_t' else UNSIGNED_LIMITS.get(kind,LIMITS.get(kind))
++    # Integer widths are LP64. Storage and work caps are separate constraints.
++    limits = UNSIGNED_LIMITS.get(kind,LIMITS.get(kind))
+     if limits is None or low > high:
+         raise Unsupported('intermediate or conversion outside proven type')
+     if not limits[0] <= low <= high <= limits[1]:
+@@ -104,18 +105,38 @@
+ 
+ 
+ def arithmetic_kind(left, right):
+-    if ('size_t' in (left.kind, right.kind)
+-            and left.kind in (*INTEGER_KINDS, 'size_t')
+-            and right.kind in (*INTEGER_KINDS, 'size_t')
+-            and left.low >= 0 and right.low >= 0):
+-        return 'size_t'
+-    if left.kind == right.kind == 'int':
+-        return 'int'
+-    if left.kind in INTEGER_KINDS and right.kind in INTEGER_KINDS:
+-        # int promotes to long exactly; no other usual arithmetic conversion
+-        # is modelled, so size_t operands decline the proof.
+-        return 'long'
++    ranks={'int':1,'unsigned int':1,'long':2,'unsigned long':2,'unsigned long long':3}
++    a='unsigned long' if left.kind=='size_t' else left.kind
++    b='unsigned long' if right.kind=='size_t' else right.kind
++    if a in ranks and b in ranks:
++        if a==b:return a
++        if a in INTEGER_KINDS and b in INTEGER_KINDS:return 'long'
++        if a in UNSIGNED_LIMITS and b in UNSIGNED_LIMITS:
++            return max((a,b),key=ranks.get)
++        unsigned,signed=(a,b) if a in UNSIGNED_LIMITS else (b,a)
++        if ranks[unsigned]>=ranks[signed]:return unsigned
++        if LIMITS[signed][1]>=UNSIGNED_LIMITS[unsigned][1]:return signed
++        return 'unsigned '+signed
+     raise Unsupported('non-int arithmetic conversion')
++
++
++def integer_literal(text):
++    """Select C11 literal type on the pinned LP64 integer widths."""
++    match=re.fullmatch(r'(0[xX][0-9a-fA-F]+|0[0-7]*|[1-9][0-9]*)([uU](?:[lL]|ll|LL)?|(?:[lL]|ll|LL)[uU]?)?',text)
++    if not match:raise Unsupported('unsupported literal')
++    digits,suffix=match.group(1), (match.group(2) or '').lower()
++    decimal=not digits.startswith('0')
++    value=int(digits,16 if digits.lower().startswith('0x') else 10 if decimal else 8)
++    if suffix=='':candidates=['int','long'] if decimal else ['int','unsigned int','long','unsigned long']
++    elif suffix=='u':candidates=['unsigned int','unsigned long','unsigned long long']
++    elif suffix=='l':candidates=['long'] if decimal else ['long','unsigned long']
++    elif suffix in ('ul','lu'):candidates=['unsigned long','unsigned long long']
++    elif suffix in ('ull','llu'):candidates=['unsigned long long']
++    else:raise Unsupported('signed long long literal not modeled')
++    for kind in candidates:
++        limits=UNSIGNED_LIMITS.get(kind,LIMITS.get(kind))
++        if value<=limits[1]:return bounded(kind,value,value)
++    raise Unsupported('literal exceeds supported C type')
+ 
+ 
+ @lru_cache(maxsize=8)
+@@ -228,6 +249,13 @@
+             raise Unsupported('work capacity')
+ 
+     def value(self, kind, low, high, *, ub=False):
++        if kind in UNSIGNED_LIMITS:
++            if low>high:raise Unsupported('inverted unsigned interval')
++            modulus=UNSIGNED_LIMITS[kind][1]+1
++            if low//modulus==high//modulus:
++                low,high=low%modulus,high%modulus
++            else:
++                low,high=0,modulus-1
+         if self.exact and low != high:
+             raise Unsupported('inexact witness path')
+         return bounded(kind, low, high, ub=ub)
+@@ -270,6 +298,8 @@
+             return 'size_t'
+         if names in (['unsigned','long'],['unsigned','long','int']):
+             return 'unsigned long'
++        if names in (['unsigned'],['unsigned','int']):
++            return 'unsigned int'
+         if names in (['unsigned','long','long'],['unsigned','long','long','int']):
+             return 'unsigned long long'
+         raise Unsupported('unsupported scalar type')
+@@ -334,6 +364,44 @@
+         allocated[node.name] = Array((None,)*(size.low//4), kind, True)
+         failed[node.name] = PointerState(kind, 'null')
+         return [allocated, failed], []
++
++    def expression_kind(self,node,env,depth=0):
++        """Determine conditional-arm types without evaluating inactive code."""
++        self.tick()
++        if depth>64:raise Unsupported('expression type capacity')
++        a=self.ast
++        kind=lambda child:self.expression_kind(child,env,depth+1)
++        def common(left,right):
++            if left==right:return left
++            return arithmetic_kind(Bounds(left,0,0),Bounds(right,0,0))
++        if isinstance(node,a.Constant):
++            return 'int' if node.type=='char' else integer_literal(node.value).kind
++        if isinstance(node,a.ID):
++            value=env.get(node.name,getattr(self.functions,'constants',{}).get(node.name))
++            if value is not None:return value.kind
++        if isinstance(node,a.Cast):return self.type_names(node.to_type.type)
++        if isinstance(node,a.FuncCall) and isinstance(node.name,a.ID) and node.name.name in self.functions and node.name.name not in env:
++            return self.type_names(self.functions[node.name.name].decl.type.type)
++        if isinstance(node,a.BinaryOp):
++            if node.op in ('==','!=','<','<=','>','>=','&&','||'):return 'int'
++            if node.op in ('<<','>>'):return kind(node.left)
++            return common(kind(node.left),kind(node.right))
++        if isinstance(node,a.TernaryOp):return common(kind(node.iftrue),kind(node.iffalse))
++        if isinstance(node,a.UnaryOp):
++            if node.op=='sizeof':return 'size_t'
++            if node.op=='!':return 'int'
++            if node.op in ('+','-','~'):return kind(node.expr)
++        if isinstance(node,a.ArrayRef) and isinstance(node.name,a.ID):
++            array=env.get(node.name.name)
++            if isinstance(array,Array):return 'int' if array.kind=='char' else array.kind
++        if isinstance(node,a.StructRef):
++            owner=kind(node.name)
++            if node.type=='->' and owner.startswith('ptr:'):owner=owner[4:]
++            definition=self.record_definitions.get(owner)
++            if definition:
++                for field in definition.decls:
++                    if field.name==node.field.name:return self.scalar_type(field)
++        raise Unsupported('unknown expression type')
+ 
+     def expr(self, node, env, depth=0):
+         self.tick()
+@@ -363,19 +431,12 @@
+                 raise Unsupported('unknown or uninitialized record member')
+             return member
+         if isinstance(node, ast.Constant):
+-            unsigned = re.fullmatch(r'(0|[1-9][0-9]*)([uU][lL]{1,2}|[lL]{1,2}[uU])',node.value)
+-            if node.type in ('unsigned long int','unsigned long long int') and unsigned:
+-                kind = 'unsigned long long' if unsigned.group(2).lower().count('l') == 2 else 'unsigned long'
+-                value = int(unsigned.group(1))
+-                return self.value(kind,value,value)
+             if node.type == 'char' and re.fullmatch("'[0-9]'", node.value):
+                 value = ord(node.value[1])
+                 return self.value('int', value, value)
+-            match = re.fullmatch(r'(0|[1-9][0-9]*)([lL]?)', node.value)
+-            if node.type not in ('int', 'long int', 'long') or match is None:
++            if node.type in ('char','string','float','double','long double'):
+                 raise Unsupported('unsupported literal')
+-            value = int(match.group(1))
+-            return self.value('long' if match.group(2) else 'int', value, value)
++            return integer_literal(node.value)
+         if isinstance(node, ast.ArrayRef):
+             cells, low, high = self.array_access(node, env, depth)
+             selected = cells[low:high + 1]
+@@ -393,6 +454,7 @@
+             # proven; it declines rather than wrapping.
+             return self.value(kind, value.low, value.high)
+         if isinstance(node, ast.TernaryOp):
++            result_kind=self.expression_kind(node,env)
+             condition = ev(node.cond)
+             values = []
+             if condition.low != 0 or condition.high != 0:
+@@ -403,7 +465,9 @@
+                 narrowed = self.assume(node.cond, env, False)
+                 if narrowed is not None:
+                     values.append(self.expr(node.iffalse, narrowed, depth + 1))
+-            return self.joined(values)
++            converted=[self.value(result_kind,v.low,v.high) if isinstance(v,Bounds) else v for v in values]
++            if any(v.kind!=result_kind for v in converted):raise Unsupported('conditional type mismatch')
++            return self.joined(converted)
+         if isinstance(node, ast.FuncCall):
+             if not isinstance(node.name, ast.ID) or node.name.name in env:
+                 raise Unsupported('indirect or shadowed callee')
+@@ -427,10 +491,14 @@
+                 if isinstance(array, Array) and array.kind == 'char':
+                     return self.value('size_t', len(array.cells), len(array.cells))
+             raise Unsupported('unsupported sizeof operand')
+-        if isinstance(node, ast.UnaryOp) and node.op in ('+', '-', '!'):
++        if isinstance(node, ast.UnaryOp) and node.op in ('+', '-', '!', '~'):
+             value = ev(node.expr)
+-            if value.kind not in INTEGER_KINDS:
++            if value.kind not in (*INTEGER_KINDS,*UNSIGNED_LIMITS):
+                 raise Unsupported('non-int unary conversion')
++            if node.op=='~':
++                if value.kind not in UNSIGNED_LIMITS:raise Unsupported('signed complement not modeled')
++                maximum=UNSIGNED_LIMITS[value.kind][1]
++                return self.value(value.kind,maximum-value.high,maximum-value.low)
+             if node.op == '+':
+                 return value
+             if node.op == '-':
+@@ -486,12 +554,18 @@
+             values = [(x and y) if op == '&&' else (x or y) for x in a for y in b]
+             return self.value('int', min(values), max(values))
+         left, right = ev(node.left), ev(node.right)
++        if op in ('<<','>>'):
++            width={'int':32,'unsigned int':32,'long':64,'unsigned long':64,'unsigned long long':64,'size_t':64}.get(left.kind)
++            if width is None or right.kind not in NUMERIC_KINDS:
++                raise Unsupported('unsupported shift type')
++            if right.low<0 or right.high>=width:raise Overflow('shift count outside promoted width')
++            if left.low<0:raise Unsupported('negative signed shift operand')
++            if op=='<<':return self.value(left.kind,left.low<<right.low,left.high<<right.high,ub=True)
++            return self.value(left.kind,left.low>>right.high,left.high>>right.low)
++        kind=arithmetic_kind(left,right)
++        left=self.value(kind,left.low,left.high)
++        right=self.value(kind,right.low,right.high)
+         if op in ('<', '<=', '>', '>=', '==', '!='):
+-            # Comparisons involving size_t are allowed only where promotions
+-            # cannot change either nonnegative value.
+-            if (left.kind != right.kind and (left.low < 0 or right.low < 0)
+-                    and not (left.kind in INTEGER_KINDS and right.kind in INTEGER_KINDS)):
+-                raise Unsupported('mixed comparison conversion')
+             if op == '<': low, high = left.high < right.low, left.low < right.high
+             elif op == '<=': low, high = left.high <= right.low, left.low <= right.high
+             elif op == '>': low, high = left.low > right.high, left.high > right.low
+@@ -501,29 +575,22 @@
+                 disjoint = left.high < right.low or right.high < left.low
+                 low, high = (equal, not disjoint) if op == '==' else (disjoint, not equal)
+             return self.value('int', int(low), int(high))
+-        kind = arithmetic_kind(left, right)
+         if op == '+': return self.value(kind, left.low + right.low, left.high + right.high, ub=True)
+         if op == '-': return self.value(kind, left.low - right.high, left.high - right.low, ub=True)
+         if op == '*':
+             values = [a*b for a in (left.low, left.high) for b in (right.low, right.high)]
+             return self.value(kind, min(values), max(values), ub=True)
+-        if op in ('&', '|', '^', '<<', '>>'):
+-            if kind != 'int' or left.low < 0 or right.low < 0:
++        if op in ('&', '|', '^'):
++            if kind not in (*INTEGER_KINDS,*UNSIGNED_LIMITS) or left.low < 0 or right.low < 0:
+                 raise Unsupported('negative or wide bitwise operand')
+-            if op in ('<<', '>>'):
+-                if right.high >= 32:
+-                    raise Overflow('shift count outside promoted width')
+-                if op == '<<':
+-                    return self.value('int', left.low << right.low, left.high << right.high, ub=True)
+-                return self.value('int', left.low >> right.high, left.high >> right.low)
+             if left.low == left.high and right.low == right.high:
+                 value = {'&': int.__and__, '|': int.__or__, '^': int.__xor__}[op](left.low, right.low)
+-                return self.value('int', value, value)
++                return self.value(kind, value, value)
+             maximum = min(left.high, right.high) if op == '&' else (1 << max(left.high, right.high).bit_length()) - 1
+-            return self.value('int', 0, maximum)
++            return self.value(kind, 0, maximum)
+         if op not in ('/', '%') or right.low <= 0 <= right.high:
+             raise Unsupported('unsupported operator or divisor')
+-        if right.low <= -1 <= right.high and left.low == LIMITS[kind][0]:
++        if kind in INTEGER_KINDS and right.low <= -1 <= right.high and left.low == LIMITS[kind][0]:
+             raise Overflow('signed division overflow')
+         if op == '%':
+             if left.low == left.high and right.low == right.high:
+@@ -565,9 +632,10 @@
+                 continue
+             current = env[target.name]
+             bound = self.expr(other, env)
+-            if current.kind != bound.kind and not (current.kind in INTEGER_KINDS and bound.kind in INTEGER_KINDS):
+-                continue
+-            low, high = current.low, current.high
++            common=arithmetic_kind(current,bound)
++            promoted=self.value(common,current.low,current.high)
++            bound=self.value(common,bound.low,bound.high)
++            low, high = promoted.low, promoted.high
+             if relation == '<': high = min(high, bound.high - 1)
+             elif relation == '<=': high = min(high, bound.high)
+             elif relation == '>': low = max(low, bound.low + 1)
+@@ -578,6 +646,19 @@
+                 if bound.low == high: high -= 1
+             if low > high:
+                 return None
++            if common in UNSIGNED_LIMITS:
++                # Pull the narrowed comparison interval back through modulo
++                # conversion. A hull of multiple preimages is conservative.
++                modulus=UNSIGNED_LIMITS[common][1]+1
++                first,last=current.low//modulus,current.high//modulus
++                if last-first>2:raise Unsupported('conversion preimage capacity')
++                pieces=[(max(current.low,low+k*modulus),min(current.high,high+k*modulus))
++                        for k in range(first,last+1)]
++            else:
++                pieces=[(max(current.low,low),min(current.high,high))]
++            pieces=[(lo,hi) for lo,hi in pieces if lo<=hi]
++            if not pieces:return None
++            low,high=min(lo for lo,hi in pieces),max(hi for lo,hi in pieces)
+             if (low, high) != (current.low, current.high):
+                 state = dict(state)
+                 state[target.name] = bounded(current.kind, low, high)
+@@ -713,8 +794,6 @@
+             return self.assign(ast.ArrayRef(lvalue.expr, ast.Constant('int','0')), value, env)
+         if isinstance(lvalue, ast.ID) and isinstance(env.get(lvalue.name), (Bounds, Uninit)):
+             kind = env[lvalue.name].kind
+-            if kind == 'size_t' and value.kind != 'size_t' and value.low < 0:
+-                raise Unsupported('negative size_t conversion')
+             env[lvalue.name] = self.value(kind, value.low, value.high)
+         elif isinstance(lvalue, ast.ArrayRef):
+             if isinstance(lvalue.name, ast.ID) and lvalue.name.name in self.readonly_arrays:
+@@ -916,8 +995,6 @@
+                     env[node.name] = Uninit(kind)
+                 else:
+                     value = self.expr(node.init, env)
+-                    if kind == 'size_t' and value.kind != 'size_t' and value.low < 0:
+-                        raise Unsupported('negative size_t conversion')
+                     env[node.name] = self.value(kind, value.low, value.high)
+             return [env], []
+         if isinstance(node, ast.UnaryOp) and node.op in ('++', 'p++', '--', 'p--'):
+@@ -1274,7 +1351,7 @@
+             raise Unsupported('summary capacity')
+         function = self.functions[name]
+         kind = self.type_names(function.decl.type.type)
+-        if kind not in INTEGER_KINDS:
++        if kind not in NUMERIC_KINDS:
+             raise Unsupported('unsupported return type')
+         params = function.decl.type.args.params
+         if len(params) != len(arguments):
+@@ -1282,7 +1359,7 @@
+         env = {}
+         for parameter, value in zip(params, arguments):
+             parameter_kind = self.scalar_type(parameter)
+-            if parameter_kind not in INTEGER_KINDS or parameter.name in env or value.kind not in INTEGER_KINDS:
++            if parameter_kind not in NUMERIC_KINDS or parameter.name in env or value.kind not in NUMERIC_KINDS:
+                 raise Unsupported('unsupported or duplicate parameter')
+             env[parameter.name] = self.value(parameter_kind, value.low, value.high)
+         self.stack.append(name)
+--- test_v6.py
++++ test_v6.py
+@@ -231,7 +231,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 256
++    assert len(complete) == 257
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+@@ -249,6 +249,7 @@
+         '43613a59c999', '664b5ef4740a', '90f557bef83e', '9f7ec881a87f',
+         'a3f692afbcf8', 'cc6106c6c2b7', 'edd277174eb7', 'f053fc488d13',
+         '0489b1ffc4ec',
++        '1bf8095b297f',
+     } <= keys
+ 
+ 
+--- test_record_state.py
++++ test_record_state.py
+@@ -49,10 +49,10 @@
+     assert p.null_constant(p.ast.Constant('unsigned long long int','7ULL')) is False
+     assert p.null_constant(p.ast.Constant('int','0')) is True
+ 
+-def test_unsigned_wrap_and_negative_mixed_comparison_still_decline():
+-    assert prove('int f(int x) {unsigned long long w=18446744073709551615ULL;w++;return 0;}','f') is None
+-    assert prove('int f(long x) {unsigned long long w=(unsigned long long)x;return w>255ULL;}','f') is None
+-    assert prove('int f(int x) {unsigned long long w=255ULL;return x<w;}','f') is None
++def test_unsigned_wrap_and_negative_mixed_comparison_have_c_bounds():
++    assert prove('int f(int x) {unsigned long long w=18446744073709551615ULL;w++;return (int)w;}','f')['return_bounds']==[0,0]
++    assert prove('int f(long x) {unsigned long long w=(unsigned long long)x;return w>255ULL;}','f')['return_bounds']==[0,1]
++    assert prove('int f(int x) {unsigned long long w=255ULL;return x<w;}','f')['return_bounds']==[0,1]
+ 
+ def test_incompatible_struct_types_and_layouts_decline():
+     code='struct A {int x;};struct B {int x;};int f(int x) {struct A a;struct B b;b.x=1;a=b;return a.x;}'
+--- test_heap_state.py
++++ test_heap_state.py
+@@ -57,7 +57,7 @@
+ def test_wrong_deallocator_symbol_cannot_end_lifetime():
+     assert prove('int free(int n) {return n;}\n'+SAFE,'f') is None
+ 
+-def test_negative_size_t_conversion_does_not_silently_wrap():
++def test_huge_wrapped_size_t_allocation_remains_outside_storage_budget():
+     assert prove(SAFE.replace('2*sizeof *p','(size_t)-1'),'f') is None
+ 
+ def test_allocation_path_budget_is_enforced():
+--- test_array_effects.py
++++ test_array_effects.py
+@@ -56,9 +56,10 @@
+     code='long f(int x) {if(x) return 1; return 2L;}'
+     assert prove(code,'f')['return_bounds'] == [1,2]
+ 
+-def test_size_model_capacity_is_not_a_ub_witness():
++def test_size_type_bounds_are_not_signed_ub_witnesses():
++    assert state.bounded('size_t',65536,65536,ub=True).low==65536
+     with pytest.raises(state.Unsupported) as caught:
+-        state.bounded('size_t',65536,65536,ub=True)
++        state.bounded('size_t',2**64,2**64,ub=True)
+     assert not isinstance(caught.value,state.Overflow)
+     assert witness('int f(int x) {size_t k=65535; k++; return 0;}','f') is None
+ 
+--- /dev/null
++++ test_unsigned_state.py
+@@ -0,0 +1,205 @@
++import pytest
++from test_state_proof import prove
++from test_v6 import evidence
++from src.verification import forced_edge_state as state
++
++
++@pytest.mark.parametrize('expr,expected', [
++    ('(int)(0xffffffffu % 251u)', (2**32-1)%251),
++    ('(int)((0xffffffffu + 1u) % 251u)',0),
++    ('(int)((0u - 1u) % 251u)',(2**32-1)%251),
++    ('(int)((unsigned)-1 % 251u)',(2**32-1)%251),
++    ('(int)(~0u % 251u)',(2**32-1)%251),
++    ('(int)((0xffffffffu * 2u) % 251u)',(2**32-2)%251),
++    ('(int)((1u << 31) >> 31)',1),
++    ('(int)((1u << 31L) >> 31)',1),
++    ('(int)((1UL << 63) >> 63)',1),
++    ('(int)((1u << 31) << 1)',0),
++    ('(int)(017u + 0x10u)',31),
++    ('-1 < 1u',0),
++    ('-1L < 1u',1),
++    ('-1L < 1UL',0),
++    ('(1 ? -1 : 1u) < 0',0),
++    ('(0 ? -1 : 1u) < 0',0),
++    ('(1 ? 7u : (1u/0u)) == 7u',1),
++])
++def test_unsigned_c_rules(expr,expected):
++    result=prove('int f(int x){return '+expr+';}','f')
++    assert result and result['return_bounds']==[expected,expected]
++
++
++@pytest.mark.parametrize('expr',[
++    '1u << 32','1u << 32L','1UL << 64','1u << -1',
++    '1 << 31','(-1) << 1','0u / 0u',
++    '(unsigned)(x+1)','(unsigned)(x*-1)',
++    '(int)0xffffffffu',
++])
++def test_undefined_or_unqualified_unsigned_expressions_decline(expr):
++    assert prove('int f(int x){return (int)('+expr+');}','f') is None
++
++
++def test_unsigned_helper_parameters_and_return_conversion():
++    code='static unsigned g(unsigned a){return a+1u;} int f(int x){return (int)(g((unsigned)x)%251u);}'
++    result=prove(code,'f')
++    assert result and result['return_bounds']==[0,250]
++
++
++def test_full_source_packed_word_graph_case():
++    assert prove(evidence('54b82f6a0145'),'f_53805') is not None
++
++
++def test_unsigned_wrap_does_not_become_an_overflow_witness():
++    code='int f(int x){unsigned y=(unsigned)x;y*=17u;return (int)(y%251u);}'
++    assert prove(code,'f') is not None
++    assert state.standalone_overflow_witness(code,'f') is None
++
++
++@pytest.mark.parametrize('condition', ['1 ? x : 0L','0 ? 0L : x'])
++def test_conditional_long_promotion_precedes_arithmetic(condition):
++    code='long f(int x){return ('+condition+')+1;}'
++    assert prove(code,'f')['return_bounds']==[-2147483647,2147483648]
++
++
++def test_inactive_signed_overflow_is_not_executed_but_type_is_retained():
++    assert prove('int f(int x){return (int)(1 ? 1u : x+1);}','f')['return_bounds']==[1,1]
++    assert prove('int f(int x){return 1 ? -1 : 1u;}','f') is None
++
++
++@pytest.mark.parametrize('body,expected', [
++    ('size_t n=65535;n++;return n==65536;',1),
++    ('size_t n=-1;n++;return (int)n;',0),
++    ('size_t n=0;n=-1;n++;return (int)n;',0),
++    ('return (1 ? 7u : sizeof(int))==7UL;',1),
++    ('return -1<(size_t)1;',0),
++    ('return (int)(((size_t)1<<63)>>63);',1),
++])
++def test_size_t_is_an_unsigned_type_not_a_resource_budget(body,expected):
++    assert prove('int f(int x){'+body+'}','f')['return_bounds']==[expected,expected]
++
++
++def test_equivalent_size_t_ulong_guard_narrows_array_index():
++    code='int f(int x){size_t n=(size_t)x;unsigned long limit=3UL;if(n<limit){int a[3]={1,2,3};return a[n];}return 0;}'
++    assert prove(code,'f')['return_bounds']==[0,3]
++
++
++def test_unsigned_guard_maps_back_to_signed_input():
++    code='int f(int x){if(x<1u){return x+1;}return 0;}'
++    assert prove(code,'f')['return_bounds']==[0,1]
++    bad='int f(int x){if(x>1u){return x+1;}return 0;}'
++    assert prove(bad,'f') is None
++
++
++@pytest.mark.parametrize('source_kind,bound_kind,bits', [
++    ('int','unsigned int',32), ('int','unsigned long',64),
++    ('long','unsigned long',64), ('unsigned int','int',32),
++    ('size_t','unsigned long',64), ('unsigned long','size_t',64),
++])
++def test_comparison_projection_preserves_feasible_reference_inputs(source_kind,bound_kind,bits):
++    limits={'int':(-2**31,2**31-1), 'long':(-2**63,2**63-1),
++            'unsigned int':(0,2**32-1), 'unsigned long':(0,2**64-1),
++            'size_t':(0,2**64-1)}
++    operators={'<':lambda a,b:a<b, '<=':lambda a,b:a<=b,
++               '>':lambda a,b:a>b, '>=':lambda a,b:a>=b,
++               '==':lambda a,b:a==b, '!=':lambda a,b:a!=b}
++    modulus=2**bits
++    lo,hi=limits[source_kind]
++    blo,bhi=limits[bound_kind]
++    intervals={(max(lo,c-3),min(hi,c+3)) for c in (lo,-1,0,1,hi)}
++    intervals={pair for pair in intervals if pair[0]<=pair[1]}
++    bounds={blo,bhi,0,1,3}
++    if blo<0:bounds.add(-1)
++    for low,high in sorted(intervals):
++        for bound in sorted(bounds):
++            for op,reference in operators.items():
++                for reverse in (False,True):
++                    for truth in (False,True):
++                        proof=state.StateProof({})
++                        left,right=proof.ast.ID('x'),proof.ast.ID('b')
++                        if reverse:left,right=right,left
++                        node=proof.ast.BinaryOp(op,left,right)
++                        env={'x':state.Bounds(source_kind,low,high),
++                             'b':state.Bounds(bound_kind,bound,bound)}
++                        result=proof.assume(node,env,truth)
++                        feasible=[]
++                        for x in range(low,high+1):
++                            a,b=x%modulus,bound%modulus
++                            if reverse:a,b=b,a
++                            if reference(a,b)==truth:feasible.append(x)
++                        if feasible:
++                            assert result is not None,(source_kind,bound_kind,op,reverse,truth,env)
++                            assert all(result['x'].low<=x<=result['x'].high for x in feasible)
++                            assert result['b'].low<=bound<=result['b'].high
++                        if result is not None:
++                            assert low<=result['x'].low<=result['x'].high<=high
++
++
++@pytest.mark.parametrize('literal,kind,value', [
++    ('2147483648','long',2**31), ('0x80000000','unsigned int',2**31),
++    ('4294967296u','unsigned long',2**32), ('0xffffffffffffffffUL','unsigned long',2**64-1),
++    ('1ULL','unsigned long long',1), ('077','int',63),
++])
++def test_literal_types_follow_base_and_suffix(literal,kind,value):
++    functions=state.parsed_functions('int f(int x){return '+literal+';}')
++    node=functions['f'].body.block_items[0].expr
++    result=state.StateProof(functions).expr(node,{})
++    assert (result.kind,result.low,result.high)==(kind,value,value)
++
++
++def test_unsigned_interval_results_include_independent_integer_reference():
++    code='int f(int x){unsigned y=(unsigned)x;return (int)((y*17u+3u)%251u);}'
++    result=prove(code,'f')
++    assert result
++    for x in [-2**31,2**31-1,*range(-100,101)]:
++        expected=(((x%(2**32))*17+3)%(2**32))%251
++        assert result['return_bounds'][0]<=expected<=result['return_bounds'][1]
++
++
++@pytest.mark.parametrize('kind,bits', [('unsigned int',32),('unsigned long',64),('unsigned long long',64)])
++def test_unsigned_interval_conversion_contains_every_reference_value(kind,bits):
++    p=state.StateProof({})
++    modulus=2**bits
++    for center in [-modulus,-1,0,modulus-1,modulus,2*modulus]:
++        for width in range(9):
++            low,high=center-width,center+width
++            bound=p.value(kind,low,high)
++            assert all(bound.low<=n%modulus<=bound.high for n in range(low,high+1))
++
++
++@pytest.mark.parametrize('a_kind,b_kind,result_kind', [
++    ('int','unsigned int','unsigned int'), ('unsigned int','int','unsigned int'),
++    ('long','unsigned int','long'), ('unsigned int','long','long'),
++    ('int','unsigned long','unsigned long'), ('long','unsigned long','unsigned long'),
++    ('unsigned long','long','unsigned long'), ('unsigned long long','long','unsigned long long'),
++    ('unsigned int','unsigned long','unsigned long'), ('unsigned long','unsigned long long','unsigned long long'),
++    ('unsigned int','unsigned int','unsigned int'),
++])
++def test_exact_integer_reference_matrix(a_kind,b_kind,result_kind):
++    # Independent LP64 reference uses a fixed conversion table, not the
++    # interpreter's arithmetic_kind or value helpers to compute expectations.
++    types={'int':(-2**31,2**31-1), 'long':(-2**63,2**63-1),
++           'unsigned int':(0,2**32-1), 'unsigned long':(0,2**64-1),
++           'unsigned long long':(0,2**64-1)}
++    def values(kind):
++        lo,hi=types[kind]
++        return sorted({lo,hi,0,1,7,-1 if lo<0 else hi-1})
++    unsigned=result_kind.startswith('unsigned')
++    lo,hi=types[result_kind]
++    operators={'+':lambda a,b:a+b, '-':lambda a,b:a-b, '*':lambda a,b:a*b,
++               '<':lambda a,b:int(a<b), '<=':lambda a,b:int(a<=b),
++               '>':lambda a,b:int(a>b), '>=':lambda a,b:int(a>=b),
++               '==':lambda a,b:int(a==b), '!=':lambda a,b:int(a!=b)}
++    proof=state.StateProof({},exact=True)
++    for a in values(a_kind):
++        for b in values(b_kind):
++            av,bv=(a%(hi+1),b%(hi+1)) if unsigned else (a,b)
++            for op,reference in operators.items():
++                expected=reference(av,bv)
++                comparison=op not in ('+','-','*')
++                if unsigned and not comparison:expected%=hi+1
++                node=proof.ast.BinaryOp(op,proof.ast.ID('a'),proof.ast.ID('b'))
++                env={'a':state.Bounds(a_kind,a,a),'b':state.Bounds(b_kind,b,b)}
++                if not comparison and not unsigned and not lo<=expected<=hi:
++                    with pytest.raises(state.Overflow):proof.expr(node,env)
++                else:
++                    actual=proof.expr(node,env)
++                    assert (actual.kind,actual.low,actual.high)==('int' if comparison else result_kind,expected,expected)
+--- /dev/null
++++ integer_reference.c
+@@ -0,0 +1,23 @@
++/* Trusted compile-only fixture. Never includes or executes corpus source. */
++#include <limits.h>
++#include <stddef.h>
++#pragma GCC diagnostic ignored "-Wsign-compare"
++#define KIND(x) _Generic((x), int: 1, unsigned int: 2, long: 3, unsigned long: 4, unsigned long long: 5, default: 0)
++_Static_assert(CHAR_BIT == 8 && sizeof(int) == 4 && sizeof(long) == 8 && sizeof(long long) == 8, "LP64 required");
++_Static_assert(sizeof(size_t) == 8 && KIND((size_t)0) == 4, "LP64 size_t required");
++_Static_assert((size_t)-1 + 1 == 0, "size_t wraps as unsigned");
++_Static_assert(KIND(2147483648) == 3, "decimal rank");
++_Static_assert(KIND(0x80000000) == 2, "hex rank");
++_Static_assert(KIND(4294967296u) == 4, "unsigned rank");
++_Static_assert(KIND(1ULL) == 5, "ULL rank");
++_Static_assert(KIND(077) == 1 && 077 == 63, "octal");
++_Static_assert(0xffffffffu + 1u == 0u, "unsigned addition");
++_Static_assert(0u - 1u == UINT_MAX, "unsigned subtraction");
++_Static_assert(0xffffffffu * 2u == UINT_MAX - 1u, "unsigned multiplication");
++_Static_assert((unsigned)-1 == UINT_MAX, "unsigned cast");
++_Static_assert(~0u == UINT_MAX, "unsigned complement");
++_Static_assert(((1u << 31L) << 1) == 0u, "shift type is lhs type");
++_Static_assert(((1UL << 63) >> 63) == 1UL, "wide shift");
++_Static_assert((-1 < 1u) == 0 && (-1L < 1u) == 1 && (-1L < 1UL) == 0, "usual conversions");
++_Static_assert(KIND(1 ? -1 : 1u) == 2 && (1 ? -1 : 1u) == UINT_MAX, "conditional common type");
++_Static_assert((1 ? 7u : 1u / 0u) == 7u, "inactive operand not evaluated");

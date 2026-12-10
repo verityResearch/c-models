@@ -1,0 +1,1 @@
+{"backend":"startup-singleton-terminal-selector-x86_64-v1","schema_version":1,"selectors":[{"relocation_sha256":"497b8ea86e7500bb8af714a66199c845cfdc16fc524d26c4a0fe72132f424e85","site":[0,4220303],"slot_virtual_address":5545912,"symbol_name":"__libc_start_main"}]}

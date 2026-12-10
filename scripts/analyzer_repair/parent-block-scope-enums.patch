@@ -1,0 +1,173 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -267,6 +267,9 @@
+         self.recursive = {}
+         self.return_effects = None
+         self.readonly_arrays = set()
++        # Every name ever bound as a block-scope enumerator in this analysis.
++        # Writes to such a name abstain even after its block ends: conservative.
++        self.local_enum_constants = set()
+         self.effect_reached = set()
+         self.record_definitions = {f'record:global:{name}':node
+                                    for name,node in getattr(functions,'records',{}).items()}
+@@ -729,10 +732,47 @@
+             states = following
+         return states, returned
+ 
++    def integer_constant_expression(self, node, env):
++        """C11 6.6 integer constant expressions, restricted to a checked subset."""
++        ast = self.ast
++        pending = [node]
++        while pending:
++            part = pending.pop()
++            if isinstance(part, ast.Constant):
++                if part.type not in ('int', 'char') and not part.type.endswith('int'):
++                    return False
++                continue
++            if isinstance(part, ast.ID):
++                if part.name in env:
++                    if part.name not in self.local_enum_constants:
++                        return False
++                elif part.name not in getattr(self.functions, 'constants', {}):
++                    return False
++                continue
++            if isinstance(part, ast.UnaryOp) and part.op == 'sizeof':
++                if not isinstance(part.expr, ast.Typename):
++                    return False
++                continue
++            if isinstance(part, ast.UnaryOp):
++                if part.op not in ('-', '+', '~', '!'):
++                    return False
++                pending.append(part.expr)
++            elif isinstance(part, ast.BinaryOp):
++                pending.extend((part.left, part.right))
++            elif isinstance(part, ast.TernaryOp):
++                pending.extend((part.cond, part.iftrue, part.iffalse))
++            elif isinstance(part, ast.Cast):
++                if self.type_names(part.to_type.type) not in NUMERIC_KINDS:
++                    return False
++                pending.append(part.expr)
++            else:
++                return False
++        return True
++
+     def declare_array(self, node, env):
+         ast = self.ast
+         if (node.quals or node.storage or node.funcspec or node.type.dim_quals
+-                or not isinstance(node.type.dim, ast.Constant)
++                or node.type.dim is None
+                 or not isinstance(node.type.type, ast.TypeDecl) or node.type.type.quals
+                 or not isinstance(node.type.type.type, (ast.IdentifierType,ast.Struct,ast.Enum))):
+             raise Unsupported('unsupported array declaration')
+@@ -743,6 +783,9 @@
+         extent = self.expr(node.type.dim, env)
+         if extent.low != extent.high or not 1 <= extent.low <= MAX_ARRAY:
+             raise Unsupported('array capacity or nonconstant extent')
++        if node.init is not None and not self.integer_constant_expression(node.type.dim, env):
++            # A variable length array cannot be initialized (C11 6.7.9p3).
++            raise Unsupported('initialized variable length array')
+         cells = [None] * extent.low
+         if kind.startswith('record:'):
+             if node.init is not None:
+@@ -834,6 +877,8 @@
+             return
+         if isinstance(lvalue, ast.UnaryOp) and lvalue.op == '*':
+             return self.assign(ast.ArrayRef(lvalue.expr, ast.Constant('int','0')), value, env)
++        if isinstance(lvalue, ast.ID) and lvalue.name in self.local_enum_constants:
++            raise Unsupported('write to enumeration constant')
+         if isinstance(lvalue, ast.ID) and isinstance(env.get(lvalue.name), (Bounds, Uninit)):
+             kind = env[lvalue.name].kind
+             env[lvalue.name] = self.value(kind, value.low, value.high)
+@@ -1020,6 +1065,31 @@
+                     raise Unsupported('shadowed record tag')
+                 self.record_definitions[key] = node.type
+                 return [env],[]
++            if node.name is None and isinstance(node.type, ast.Enum) and node.type.values:
++                # A block-scope enum definition contributes constants, not
++                # storage. They bind in this block's environment rather than the
++                # function table, so an inner definition cannot leak outward or
++                # collide with another function's tag.
++                if node.quals or node.storage or node.funcspec:
++                    raise Unsupported('decorated local enum')
++                next_value = 0
++                for item in node.type.values.enumerators:
++                    if (item.name in env or item.name in self.functions
++                            or item.name in getattr(self.functions, 'constants', {})):
++                        raise Unsupported('shadowed local enum constant')
++                    if item.value is None:
++                        value = bounded('int', next_value, next_value)
++                    else:
++                        if not self.integer_constant_expression(item.value, env):
++                            raise Unsupported('nonconstant local enum initializer')
++                        value = self.expr(item.value, env)
++                        if value.low != value.high:
++                            raise Unsupported('nonconstant local enum initializer')
++                        value = bounded('int', value.low, value.high)
++                    env[item.name] = value
++                    self.local_enum_constants.add(item.name)
++                    next_value = value.low + 1
++                return [env],[]
+             if node.name in env:
+                 raise Unsupported('shadowed declaration')
+             if (isinstance(node.type,ast.PtrDecl) and isinstance(node.init,ast.FuncCall)
+@@ -1062,6 +1132,8 @@
+             if not isinstance(node.expr, ast.ID):
+                 op='+=' if '+' in node.op else '-='
+                 return self.statement(ast.Assignment(op,node.expr,ast.Constant('int','1')),env)
++            if node.expr.name in self.local_enum_constants:
++                raise Unsupported('write to enumeration constant')
+             value = self.read(node.expr.name, env)
+             delta = 1 if '+' in node.op else -1
+             env[node.expr.name] = self.value(value.kind, value.low + delta, value.high + delta, ub=True)
+--- test_enum_arrays.py
++++ test_enum_arrays.py
+@@ -78,3 +78,49 @@
+     assert prove(borrowed,'f')['return_bounds']==[8,8]
+     local=borrowed.replace('return sizeof p;','int a[5];return sizeof a;')
+     assert prove(local,'f')['return_bounds']==[20,20]
++
++
++# Phase 1.3b: block-scope enum constants and singleton-proved array extents.
++@pytest.mark.parametrize('code,expected', [
++    ('int f(int x){enum{A=3};return A;}', 3),
++    ('int f(int x){enum{A=3,B,C=A*2};return B+C;}', 10),
++    ('int f(int x){enum{A=3};int a[A];a[0]=1;a[2]=2;return a[2]+a[0];}', 3),
++    ('int f(int x){enum{A=3};int a[A]={1,2,3};return a[2]+sizeof a;}', 15),
++    ('enum{G=2};int f(int x){enum{A=(int)G+1};int a[A];a[2]=5;return a[2];}', 5),
++    ('int f(int x){enum{A=sizeof(int)};return A;}', 4),
++    ('int f(int x){enum{A=4/2,B=A?7:8};return B;}', 7),
++    ('int f(int x){int n=3;int a[n];a[2]=1;return a[2];}', 1),
++    ('int f(int x){const int n=2;int a[n];a[0]=1;return a[0]+sizeof a;}', 9),
++    ('int f(int x){{enum{A=1};} {int A=0;return A;}}', 0),
++])
++def test_block_enum_and_singleton_extent(code, expected):
++    assert prove(code, 'f')['return_bounds'] == [expected, expected]
++
++
++@pytest.mark.parametrize('code', [
++    'int f(int x){enum{A=3};A=4;return A;}',
++    'int f(int x){enum{A=3};A++;return A;}',
++    'int f(int x){enum{A=3};--A;return A;}',
++    'int f(int x){enum{A=3};A+=1;return A;}',
++    'int f(int x){enum{A=3};int *p=&A;return 0;}',
++    'int f(int x){int n=3;enum{A=n};return A;}',
++    'int f(int x){const int n=3;enum{A=n};return A;}',
++    'int f(int x){enum{A=x};return A;}',
++    'int f(int x){int n=3;enum{A=n++};return A;}',
++    'static int g(void){return 1;}int f(int x){enum{A=g()};return A;}',
++    'int f(int x){enum{A=(1,2)};return A;}',
++    'int f(int x){enum{A=2147483647,B};return 0;}',
++    'int f(int x){enum{A=4/0};return 0;}',
++    'int f(int x){{enum{A=4};} return A;}',
++    'int f(int x){enum{A=3};int a[A];return a[3];}',
++    'int f(int x){enum{A=-1};int a[A];return 0;}',
++    'int f(int x){enum{A=0};int a[A];return 0;}',
++    'int f(int x){int n=3;int a[n]={0};return a[0];}',
++    'int f(int x){int n=3;int a[n];return a[3];}',
++    'int f(int x){int n=x&1?2:3;int a[n];a[0]=1;return a[0];}',
++    'int f(int x){int n=3;int a[n++];a[0]=1;return a[0];}',
++    'int f(int x){enum{x=1};return x;}',
++    'int f(int x){enum{A=3};int n=A;n=A+1;A=n;return n;}',
++])
++def test_block_enum_and_extent_refutations(code):
++    assert prove(code, 'f') is None

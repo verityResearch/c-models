@@ -1,0 +1,202 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -43,6 +43,9 @@
+     cells: tuple
+     kind: str = 'int'
+     heap: bool = False
++    # Row width of a two-dimensional array. Zero means one dimension, so every
++    # existing construction keeps its meaning without naming the field.
++    row: int = 0
+ 
+ 
+ @dataclass(frozen=True)
+@@ -829,11 +832,60 @@
+                 state[target.name] = bounded(current.kind, low, high)
+         return state
+ 
++    def declare_matrix(self, node, env):
++        """Declare `T name[rows][cols]` as one row-major block.
++
++        Storing it flat keeps every existing cell operation working; the row
++        width is what lets a row subscript be bounds-checked against its own
++        extent rather than against the whole block.
++        """
++        ast = self.ast
++        inner = node.type.type
++        if (node.quals or node.storage or node.funcspec or node.type.dim_quals
++                or inner.dim_quals or node.type.dim is None or inner.dim is None
++                or not isinstance(inner.type, ast.TypeDecl) or inner.type.quals
++                or not isinstance(inner.type.type, ast.IdentifierType)):
++            raise Unsupported('unsupported array declaration')
++        kind = self.type_names(inner.type)
++        if kind not in (*NUMERIC_KINDS, *CHAR_KINDS):
++            raise Unsupported('unsupported array element')
++        rows, cols = self.expr(node.type.dim, env), self.expr(inner.dim, env)
++        if rows.low != rows.high or cols.low != cols.high:
++            raise Unsupported('array capacity or nonconstant extent')
++        if not 1 <= rows.low * cols.low <= MAX_ARRAY or cols.low < 1:
++            raise Unsupported('array capacity or nonconstant extent')
++        if node.init is not None:
++            raise Unsupported('matrix initializer not modeled')
++        env[node.name] = Array((None,) * (rows.low * cols.low), kind, False, cols.low)
++        return [env], []
++
+     def array_access(self, node, env, depth=0):
+-        if not isinstance(node.name, self.ast.ID) or not isinstance(env.get(node.name.name), Array):
++        ast = self.ast
++        if isinstance(node.name, ast.ArrayRef) and isinstance(node.name.name, ast.ID):
++            block = env.get(node.name.name.name)
++            if not isinstance(block, Array) or not block.row:
++                raise Unsupported('nonlocal or aliased array')
++            outer = self.expr(node.name.subscript, env, depth + 1)
++            inner = self.expr(node.subscript, env, depth + 1)
++            rows = len(block.cells) // block.row
++            # Each subscript is checked against its own extent, so a column
++            # index cannot run past its row into the next one.
++            if not 0 <= outer.low <= outer.high < rows:
++                raise Overflow('array index not proven in bounds')
++            if not 0 <= inner.low <= inner.high < block.row:
++                raise Overflow('array index not proven in bounds')
++            low = outer.low * block.row + inner.low
++            high = outer.high * block.row + inner.high
++            return block.cells, low, high
++        if not isinstance(node.name, ast.ID) or not isinstance(env.get(node.name.name), Array):
+             raise Unsupported('nonlocal or aliased array')
++        target = env[node.name.name]
++        if target.row:
++            # A single subscript names a row, which is a pointer to its first
++            # element; that is the borrowed-pointer shape, not a cell access.
++            raise Unsupported('row of a matrix used as a value')
+         index = self.expr(node.subscript, env, depth + 1)
+-        cells = env[node.name.name].cells
++        cells = target.cells
+         if not 0 <= index.low <= index.high < len(cells):
+             raise Overflow('array index not proven in bounds')
+         return cells, index.low, index.high
+@@ -892,6 +944,8 @@
+ 
+     def declare_array(self, node, env):
+         ast = self.ast
++        if isinstance(node.type.type, ast.ArrayDecl):
++            return self.declare_matrix(node, env)
+         # A block-scope `static const` array is a constant table. Its storage
+         # outlives the call, but const means the value cannot change between
+         # calls, so modelling it fresh each time is exact. A static that is NOT
+@@ -1016,10 +1070,18 @@
+             kind = env[lvalue.name].kind
+             env[lvalue.name] = self.value(kind, value.low, value.high)
+         elif isinstance(lvalue, ast.ArrayRef):
+-            if isinstance(lvalue.name, ast.ID) and lvalue.name.name in self.readonly_arrays:
++            # A matrix write names its block through two subscripts, so the
++            # target is found by walking down to the base rather than assuming
++            # the immediate operand is the name.
++            holder = lvalue.name
++            while isinstance(holder, ast.ArrayRef):
++                holder = holder.name
++            if not isinstance(holder, ast.ID):
++                raise Unsupported('nonlocal or aliased array')
++            if holder.name in self.readonly_arrays:
+                 raise Unsupported('write through const array parameter')
+             cells, low, high = self.array_access(lvalue, env)
+-            kind = env[lvalue.name.name].kind
++            kind = env[holder.name].kind
+             if kind.startswith('record:'):
+                 if not isinstance(value,Record) or value.kind != kind:
+                     raise Unsupported('incompatible record array assignment')
+@@ -1033,7 +1095,8 @@
+                 # cannot overwrite all possible old cells with one value.
+                 if low == high: cells[index] = value
+                 elif cells[index] is not None: cells[index] = self.joined([cells[index], value])
+-            env[lvalue.name.name] = Array(tuple(cells), kind, env[lvalue.name.name].heap)
++            previous = env[holder.name]
++            env[holder.name] = Array(tuple(cells), kind, previous.heap, previous.row)
+         else:
+             raise Unsupported('nonlocal or indirect assignment')
+ 
+--- /dev/null
++++ test_matrix.py
+@@ -0,0 +1,84 @@
++"""Twins for two-dimensional arrays.
++
++A matrix is stored as one row-major block that remembers its row width. The
++width is what lets each subscript be checked against its own extent, so a column
++index cannot run past its row into the next one.
++"""
++import pytest
++
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name='f'):
++    functions = state.parsed_functions(code)
++    proof = state.make_proof(functions)
++    with state._RecursionLimit():
++        return proof.call(name, state.full_domain_arguments(proof, name))
++
++
++def bounds(code, name='f'):
++    value = prove(code, name)
++    return (value.low, value.high)
++
++
++def test_write_and_read_a_cell():
++    assert bounds('int f(int s){ int a[2][3]; a[0][0]=1; a[1][2]=4; return a[1][2]; }') == (4, 4)
++
++
++def test_rows_do_not_alias_each_other():
++    code = 'int f(int s){ int a[2][3]; a[0][0]=1; a[1][0]=9; return a[0][0]; }'
++    assert bounds(code) == (1, 1)
++
++
++def test_nested_loop_fill_and_sum():
++    code = ('int f(int s){ int a[2][2]; int t=0;'
++            ' for (int i=0;i<2;++i) for (int j=0;j<2;++j) a[i][j]=1;'
++            ' for (int i=0;i<2;++i) for (int j=0;j<2;++j) t=t+a[i][j]; return t; }')
++    assert bounds(code) == (4, 4)
++
++
++def test_column_index_cannot_run_into_the_next_row():
++    # a[0][3] is inside the flat block but outside its row, so it must decline.
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s){ int a[2][3]; a[0][0]=1; return a[0][3]; }')
++
++
++def test_row_index_past_the_extent_declines():
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s){ int a[2][3]; a[0][0]=1; return a[2][0]; }')
++
++
++def test_negative_indices_decline():
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s){ int a[2][3]; a[0][0]=1; return a[0][-1]; }')
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s){ int a[2][3]; a[0][0]=1; return a[-1][0]; }')
++
++
++def test_cell_read_before_write_declines():
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s){ int a[2][3]; a[0][0]=1; return a[1][1]; }')
++
++
++def test_unproven_index_declines():
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s){ int a[2][3]; a[0][0]=1; return a[0][s]; }')
++
++
++def test_row_used_as_a_pointer_declines():
++    # A single subscript names a row, which is a pointer to its first element.
++    # That is the borrowed-pointer shape and is not modelled here.
++    code = ('int f(int s){ int a[2][2]; a[0][0]=1; a[0][1]=0; a[1][0]=0; a[1][1]=0;'
++            ' int *r = a[0]; return r[0]; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_matrix_initializer_declines():
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s){ int a[2][2] = {{1,2},{3,4}}; return a[0][0]; }')
++
++
++def test_one_dimensional_arrays_are_unaffected():
++    assert bounds('int f(int s){ int a[3]; a[0]=5; return a[0]; }') == (5, 5)

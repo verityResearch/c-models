@@ -1,0 +1,52 @@
+{
+  "policy": {
+    "backend": "independent-libgcc-indirect-site-policy-x86_64-v1",
+    "complete_decoder_graph": false,
+    "d8i1_manifest_sha256": "ef3e0a2af73dd208a47386cd2ca003577bfc68b6f740271d4e1e9a8f926a2765",
+    "global_relocations_complete": false,
+    "got_runtime_state_bound": false,
+    "ifunc_results_bound": false,
+    "image_sha256": "sha256:7f3b7743ecfe5b5ccdc1c7490ddc40b3547f7a230d5a3ad5e68a7f53c6ed79db",
+    "libgcc_object_index": 4,
+    "libgcc_object_path": "/usr/lib/x86_64-linux-gnu/libgcc_s.so.1",
+    "libgcc_object_sha256": "d93224d2b0dab4247598be683adca02f5cf00586f99c187579cd7e92058fb7cb",
+    "libgcc_object_size": 183024,
+    "name": "phase1d5-libgcc-cpu-indicator-indirect-sites-v1",
+    "non_authoritative": true,
+    "object_closure_sha256": "eb418931437c8a80c78408a12f66addf46265797429acfc3e9ce23b6c065a83b",
+    "per_site_arc_count": 35,
+    "rollout_authority": false,
+    "root_size": 4325,
+    "root_start_virtual_address": 18800,
+    "schema_version": 1,
+    "site_rule_count": 3,
+    "sites": [
+      {
+        "allowed_target_virtual_addresses": [
+          20785, 21511, 21527, 21798, 21823, 21839, 21851,
+          21883, 21899, 21911, 21943, 21959, 21971, 21999,
+          22011, 22027, 22039, 22055, 22067, 22079, 22095
+        ],
+        "site_virtual_address": 20707,
+        "terminator": "jump_indirect"
+      },
+      {
+        "allowed_target_virtual_addresses": [
+          20889, 21539, 21572, 21640, 21691, 21703, 21740, 21752
+        ],
+        "site_virtual_address": 21395,
+        "terminator": "jump_indirect"
+      },
+      {
+        "allowed_target_virtual_addresses": [
+          20785, 21527, 21867, 21927, 22158, 22170
+        ],
+        "site_virtual_address": 21488,
+        "terminator": "jump_indirect"
+      }
+    ],
+    "unique_target_count": 33,
+    "verifier_authority": false
+  },
+  "policy_sha256": "a608e4cf236a6be929d04d31ed6df23785b779da73869f422591807e4600ab00"
+}

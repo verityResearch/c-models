@@ -1,0 +1,170 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -1236,6 +1236,7 @@
+         ast = self.ast
+         state = dict(env)
+         declared = None
++        name = None
+         if isinstance(node.init, ast.DeclList) and len(node.init.decls) == 1:
+             declaration = node.init.decls[0]
+             if isinstance(declaration.type, ast.ArrayDecl) or declaration.init is None:
+@@ -1246,15 +1247,47 @@
+                 and isinstance(node.init.lvalue, ast.ID)):
+             state = self.statement(node.init, state)[0][0]
+             name = node.init.lvalue.name
+-        else:
++        elif node.init is not None:
+             raise Unsupported('unsupported loop initializer')
+-        if (node.cond is None or not isinstance(node.next, ast.UnaryOp)
+-                or node.next.op not in ('++', 'p++', '--', 'p--')
+-                or not isinstance(node.next.expr, ast.ID) or node.next.expr.name != name):
++        # An absent initializer carries the induction variable in from the
++        # enclosing scope; the step still names it, and the entry state already
++        # holds whatever range it reached there.
++        stepped = None
++        if node.next is None:
++            stepped = None
++        elif (isinstance(node.next, ast.UnaryOp) and node.next.op in ('++', 'p++', '--', 'p--')
++                and isinstance(node.next.expr, ast.ID)):
++            stepped = node.next.expr.name
++        elif (isinstance(node.next, ast.Assignment) and node.next.op in ('+=', '-=')
++                and isinstance(node.next.lvalue, ast.ID)):
++            # A stride is admissible only when it is a single positive value, so
++            # the induction variable stays monotone exactly as ++ and -- keep it.
++            # A zero or unproven stride could step nowhere, or in both directions
++            # on different paths, and neither is a terminating loop.
++            stride = self.expr(node.next.rvalue, state)
++            if not isinstance(stride, Bounds) or stride.low != stride.high or stride.low <= 0:
++                raise Unsupported('unsupported loop control')
++            stepped = node.next.lvalue.name
++        else:
++            raise Unsupported('unsupported loop control')
++        if name is None:
++            name = stepped
++        elif stepped is not None and stepped != name:
++            raise Unsupported('unsupported loop control')
++        if node.cond is None and node.next is not None:
++            # A stepped loop with no condition never leaves through the header,
++            # so its exits would depend entirely on the body while the step keeps
++            # running. Decline rather than model that shape here.
++            raise Unsupported('unsupported loop control')
++        if name is None and node.cond is not None:
+             raise Unsupported('unsupported loop control')
++        # A missing condition is the always-true header of `for (;;)`. Exits then
++        # come only from `break` or `return` in the body, and the iteration cap
++        # still refuses a loop with no proven exit.
++        condition = node.cond if node.cond is not None else ast.Constant('int', '1')
+         # The induction variable is only changed by the loop step. This is a
+         # deliberate restriction, not required for soundness of the join.
+-        pending = [node.stmt]
++        pending = [node.stmt] if name is not None else []
+         while pending:
+             self.tick()
+             current = pending.pop()
+@@ -1264,7 +1297,7 @@
+                         and isinstance(current.expr, ast.ID) and current.expr.name == name)):
+                 raise Unsupported('loop-body control mutation')
+             pending.extend(child for _, child in current.children())
+-        exits, returned = self.loop(node.cond, node.stmt, node.next, state)
++        exits, returned = self.loop(condition, node.stmt, node.next, state)
+         if declared is not None:
+             for exit_state in exits:
+                 exit_state.pop(declared, None)
+--- /dev/null
++++ test_loop_forms.py
+@@ -0,0 +1,95 @@
++"""Refutation twins for the widened loop forms (plan 1.2).
++
++Three header shapes become admissible: an absent initializer, a constant stride
++step, and the always-true header of `for (;;)`. Each test pins the boundary of
++one of them, so a shape that cannot be shown to terminate still declines instead
++of being unrolled into a proof.
++"""
++import pytest
++
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name):
++    functions = state.parsed_functions(code)
++    proof = state.make_proof(functions)
++    with state._RecursionLimit():
++        return proof.call(name, state.full_domain_arguments(proof, name))
++
++
++def test_absent_initializer_carries_the_variable_in_from_scope():
++    code = ('int f(int seed) { int total = 0; int i = 0;'
++            ' for (; i < 4; ++i) total += 1; return total; }')
++    value = prove(code, 'f')
++    assert (value.low, value.high) == (4, 4)
++
++
++def test_constant_stride_is_admissible():
++    code = ('int f(int seed) { int total = 0;'
++            ' for (int i = 0; i < 9; i += 3) total += 1; return total; }')
++    value = prove(code, 'f')
++    assert (value.low, value.high) == (3, 3)
++
++
++def test_stride_that_overshoots_still_terminates_with_the_right_count():
++    code = ('int f(int seed) { int total = 0;'
++            ' for (int i = 0; i + 2 < 8; i += 3) total += 1; return total; }')
++    value = prove(code, 'f')
++    assert (value.low, value.high) == (2, 2)
++
++
++def test_forever_loop_exits_only_through_break():
++    code = ('int f(int seed) { int i = 0;'
++            ' for (;;) { if (i >= 5) break; ++i; } return i; }')
++    value = prove(code, 'f')
++    assert (value.low, value.high) == (5, 5)
++
++
++def test_forever_loop_without_a_proven_exit_declines():
++    # No break and no return: the iteration cap must refuse this rather than
++    # letting the unrolling end quietly at the budget.
++    code = 'int f(int seed) { int i = 0; for (;;) { ++i; } return i; }'
++    with pytest.raises(state.Unsupported):
++        prove(code, 'f')
++
++
++def test_zero_stride_declines():
++    # A zero stride never advances the induction variable, so the loop does not
++    # terminate and must not be proved.
++    code = ('int f(int seed) { int total = 0;'
++            ' for (int i = 0; i < 4; i += 0) total += 1; return total; }')
++    with pytest.raises(state.Unsupported):
++        prove(code, 'f')
++
++
++def test_unproven_stride_declines():
++    # A stride that is not a single value could step differently on different
++    # paths, so monotonicity is not established.
++    code = ('int f(int seed) { int total = 0; int k = seed & 1;'
++            ' for (int i = 0; i < 8; i += k) total += 1; return total; }')
++    with pytest.raises(state.Unsupported):
++        prove(code, 'f')
++
++
++def test_negative_stride_declines():
++    # `i += -1` against an upper-bound condition runs away from the bound.
++    code = ('int f(int seed) { int total = 0;'
++            ' for (int i = 0; i < 4; i += -1) total += 1; return total; }')
++    with pytest.raises(state.Unsupported):
++        prove(code, 'f')
++
++
++def test_stepped_loop_without_a_condition_declines():
++    # `for (i = 0; ; ++i)` keeps stepping with no header exit; that shape is not
++    # modelled, so it declines rather than relying on the body alone.
++    code = 'int f(int seed) { int i; for (i = 0; ; ++i) { if (i > 3) break; } return i; }'
++    with pytest.raises(state.Unsupported):
++        prove(code, 'f')
++
++
++def test_body_mutation_of_the_induction_variable_still_declines():
++    code = ('int f(int seed) { int total = 0;'
++            ' for (int i = 0; i < 4; i += 2) { i += 1; total += 1; } return total; }')
++    with pytest.raises(state.Unsupported):
++        prove(code, 'f')

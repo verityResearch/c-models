@@ -1,0 +1,86 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -352,7 +352,10 @@
+                 raise Unsupported('unknown, inline or shadowed enum type')
+             return self.functions.enums[typ.type.name]
+         if isinstance(typ,ast.TypeDecl) and isinstance(typ.type,ast.Struct):
+-            if typ.quals or typ.type.decls:
++            # A const-qualified record is an ordinary record the caller may not
++            # write, exactly as a const scalar is; writability is tracked
++            # separately, so the qualifier alone is not a reason to decline.
++            if typ.quals not in ([], ['const']) or typ.type.decls:
+                 raise Unsupported('qualified or inline record type')
+             local = f'record:{self.stack[-1]}:{typ.type.name}' if self.stack else ''
+             key = local if local in self.record_definitions else f'record:global:{typ.type.name}'
+@@ -1049,6 +1052,8 @@
+     def assign(self, lvalue, value, env):
+         ast = self.ast
+         if isinstance(lvalue,ast.StructRef) and lvalue.type == '.' and isinstance(lvalue.field,ast.ID):
++            if isinstance(lvalue.name, ast.ID) and lvalue.name.name in self.readonly_arrays:
++                raise Unsupported('write through const record')
+             record = self.expr(lvalue.name,env)
+             if not isinstance(record,Record) or lvalue.field.name not in dict(record.fields):
+                 raise Unsupported('unknown record member assignment')
+@@ -1301,6 +1306,10 @@
+             else:
+                 kind = self.scalar_type(node)
+                 if kind.startswith('record:'):
++                    if 'const' in (node.quals or []):
++                        # A const record may be read but never written through,
++                        # so the name is marked exactly as a const array is.
++                        self.readonly_arrays.add(node.name)
+                     value = self.new_record(kind) if node.init is None else self.expr(node.init,env)
+                     if not isinstance(value,Record) or value.kind != kind:
+                         raise Unsupported('incompatible record initializer')
+--- /dev/null
++++ test_const_records.py
+@@ -0,0 +1,49 @@
++"""Twins for const-qualified record types.
++
++A const record is an ordinary record the holder may not write, exactly as a const
++scalar is. Writability is tracked separately, so the qualifier alone is not a
++reason to decline the type.
++"""
++import pytest
++
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name='f'):
++    functions = state.parsed_functions(code)
++    proof = state.make_proof(functions)
++    with state._RecursionLimit():
++        return proof.call(name, state.full_domain_arguments(proof, name))
++
++
++def bounds(code, name='f'):
++    v = prove(code, name)
++    return (v.low, v.high)
++
++
++def test_const_record_local_is_read():
++    code = ('struct P { int a; int b; };'
++            'int f(int s){ struct P p; p.a = 4; p.b = 1; const struct P q = p; return q.a; }')
++    assert bounds(code) == (4, 4)
++
++
++def test_const_record_member_write_declines():
++    code = ('struct P { int a; int b; };'
++            'int f(int s){ struct P p; p.a = 4; p.b = 1; const struct P q = p; q.a = 9; return q.a; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_inline_record_definition_still_declines():
++    # An inline definition inside a declaration has no named layout to reuse.
++    code = 'int f(int s){ struct { int a; } p; p.a = 1; return p.a; }'
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_volatile_record_still_declines():
++    code = ('struct P { int a; };'
++            'int f(int s){ struct P p; p.a = 1; volatile struct P q = p; return q.a; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)

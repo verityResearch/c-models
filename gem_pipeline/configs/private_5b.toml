@@ -1,0 +1,128 @@
+schema_version = 1
+status = "design_candidate_backend_integration_required"
+launch_ready = false
+target_parameters = 5000000000
+expected_parameters = 4966289408
+acceptance_scope = "strict_c_and_english"
+
+[data]
+planning_target_admitted_tokens = 100000000000
+planning_tokens_per_target_parameter = 20
+readiness = "no_current_qualified_corpus_established"
+count_unit = "unique_admitted_nonpadding_tokens_under_the_bound_tokenizer"
+count_repeated_epochs_as_new_data = false
+count_judge_explanations_as_training_data = false
+scaling_requires_daily_call_or_spend_cap = true
+stages_admitted_tokens = [10000000, 100000000, 1000000000, 10000000000, 100000000000]
+
+[architecture]
+vocab_size = 32768
+d_model = 4096
+num_heads = 32
+n_kv_heads = 8
+n_layers = 28
+d_ff = 10240
+seq_len = 1152
+rope_theta = 10000.0
+use_mla = false
+use_moe = false
+num_experts = 0
+
+[training]
+micro_batch_size = 1
+gradient_accumulation_steps = 32
+world_size = 1
+objective_window = "full_window_token_loss_replay"
+backward_scale_wrt_gas = false
+partial_window = "normalize_actual_window"
+empty_window = "skip_without_optimizer_step"
+learning_rate = 0.0001
+weight_decay = 0.01
+adam_betas = [0.9, 0.999]
+adam_epsilon = 0.00000001
+gradient_clip_norm = 1.0
+seq_len_buckets = [128, 256, 384, 512, 640, 768, 896, 1024, 1152]
+activation_checkpointing = "per_block_non_reentrant"
+precision = "bf16_compute_fp32_optimizer"
+require_verification = true
+allow_truncation = false
+batch_cache_size = 2
+device_batch_cache_size = 0
+row_token_cache = false
+doxastele_mask_cache = false
+cpu_threads = 12
+
+[host]
+name = "maple"
+snapshot_date = "2026-09-16"
+primary_gpu = "NVIDIA GeForce RTX 5060 Ti"
+primary_gpu_mib = 16311
+secondary_gpu = "NVIDIA GeForce RTX 5050"
+secondary_gpu_mib = 8151
+gpu_policy = "largest_gpu_only_bind_identity_at_launch"
+system_ram_gib_rounded = 372
+gpu_reserve_mib = 2048
+planning_host_ram_budget_gib = 128
+
+[deepspeed]
+train_micro_batch_size_per_gpu = 1
+gradient_accumulation_steps = 32
+train_batch_size = 32
+managed_gradient_accumulation = false
+gradient_clipping = 1.0
+
+[deepspeed.optimizer]
+type = "AdamW"
+
+[deepspeed.optimizer.params]
+lr = 0.0001
+betas = [0.9, 0.999]
+eps = 0.00000001
+weight_decay = 0.01
+torch_adam = false
+fp32_optimizer_states = true
+
+[deepspeed.bf16]
+enabled = true
+bf16_master_weights_and_grads = false
+bf16_optimizer_states = false
+
+[deepspeed.zero_optimization]
+stage = 3
+contiguous_gradients = true
+overlap_comm = false
+reduce_bucket_size = 16777216
+stage3_prefetch_bucket_size = 16777216
+stage3_param_persistence_threshold = 40960
+stage3_max_live_parameters = 268435456
+stage3_max_reuse_distance = 268435456
+stage3_gather_16bit_weights_on_model_save = false
+
+[deepspeed.zero_optimization.offload_param]
+device = "cpu"
+pin_memory = true
+
+[deepspeed.zero_optimization.offload_optimizer]
+device = "cpu"
+pin_memory = true
+
+[integration]
+backend_implemented = false
+backend_library = "deepspeed"
+backend_version = "0.19.6+cmodels.1"
+backend_core_status = "cpu_fp32_bf16_initialization_windows_and_overflow_tested"
+optimizer_resume_status = "native_cache_v1_cpu_fp32_bf16_exact_fixture_resume_passed"
+activation_checkpointing_status = "model_api_cpu_fixtures_passed_backend_binding_pending"
+sftgo_reduction_status = "zero3_cpu_window32_tail_resume_passed_backend_binding_pending"
+optimizer_requirement = "Reviewed DeepSpeedCPUAdam integration with existing loss/update semantics"
+required = [
+  "Pin and test the offload backend; do not hand-roll parameter movement",
+  "Construct parameters inside the offload initialization context, not model.to(cuda)",
+  "Bind tested non-reentrant block checkpointing into backend provenance and validate GPU/offload composition",
+  "Bind caller-controlled full-window backward(scale_wrt_gas=False), partial/empty updates and counts to training provenance",
+  "Preserve SFT-GO objective, supervision masks and difficulty gates",
+  "Preserve exact checkpoint-pair, optimizer/RNG resume and export contracts",
+  "Validate the actual admitted tokenizer vocabulary and complete untruncated rows",
+  "Measure GPU/CPU peaks, PCIe transfer and tokens/sec on an authorized small run",
+  "Bind fresh disjoint admitted corpora and a separately authorized step/token budget",
+]

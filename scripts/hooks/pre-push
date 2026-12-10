@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Versioned pre-push chain. Install once per clone:
+#   git config core.hooksPath scripts/hooks
+set -euo pipefail
+cd "$(git rev-parse --show-toplevel)"
+
+python3 scripts/check_git_operation_state.py
+
+exec .githooks/pre-push "$@"

@@ -1,0 +1,174 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -75,6 +75,9 @@
+ UNSIGNED_LIMITS = {'unsigned int':(0,2**32-1), 'unsigned long':(0,2**64-1),
+                    'unsigned long long':(0,2**64-1), 'size_t':(0,2**64-1)}
+ NUMERIC_KINDS = (*INTEGER_KINDS, *UNSIGNED_LIMITS)
++# Allocator name to its argument count. calloc(n, size) states the element
++# count separately; malloc(size) states only the byte total.
++ALLOCATORS = {'malloc': 1, 'calloc': 2}
+ SCALAR_BYTES = {'char':1,'int':4,'unsigned int':4,'long':8,'unsigned long':8,
+                 'unsigned long long':8,'size_t':8}
+ 
+@@ -387,20 +390,33 @@
+     def heap_declaration(self, node, env):
+         ast = self.ast
+         call = node.init
++        allocator = call.name.name
+         if (self.exact or node.quals or node.storage or node.funcspec or node.type.quals
+-                or 'malloc' in env or 'malloc' in self.functions or call.args is None
+-                or len(call.args.exprs) != 1):
++                or allocator in env or allocator in self.functions or call.args is None
++                or len(call.args.exprs) != ALLOCATORS[allocator]):
+             raise Unsupported('unsupported allocation declaration')
+         kind = self.type_names(node.type.type)
+-        if kind != 'int':
++        # An element width is what turns a byte count into a cell count. Only
++        # scalar kinds this model already carries have one here; a record
++        # element needs its own layout and is not handled yet.
++        width = SCALAR_BYTES.get(kind)
++        if width is None or kind not in (*INTEGER_KINDS, *UNSIGNED_LIMITS):
+             raise Unsupported('unsupported allocated element type')
+         typing = dict(env)
+         typing[node.name] = PointerState(kind, 'declared')
+-        size = self.expr(call.args.exprs[0], typing)
+-        if (size.low != size.high or size.low % 4 or not 4 <= size.low <= 4*MAX_ARRAY):
++        requested = [self.expr(argument, typing) for argument in call.args.exprs]
++        if any(value.low != value.high for value in requested):
+             raise Unsupported('unproven allocation extent')
++        total = 1
++        for value in requested:
++            total *= value.low
++        if total % width or not width <= total <= width*MAX_ARRAY:
++            raise Unsupported('unproven allocation extent')
++        # calloc zeroes its storage, so every cell starts defined. malloc leaves
++        # each cell indeterminate, which keeps a read before a write declining.
++        initial = bounded(kind, 0, 0) if allocator == 'calloc' else None
+         allocated, failed = dict(env), dict(env)
+-        allocated[node.name] = Array((None,)*(size.low//4), kind, True)
++        allocated[node.name] = Array((initial,)*(total//width), kind, True)
+         failed[node.name] = PointerState(kind, 'null')
+         return [allocated, failed], []
+ 
+@@ -1093,7 +1109,7 @@
+             if node.name in env:
+                 raise Unsupported('shadowed declaration')
+             if (isinstance(node.type,ast.PtrDecl) and isinstance(node.init,ast.FuncCall)
+-                    and isinstance(node.init.name,ast.ID) and node.init.name.name == 'malloc'):
++                    and isinstance(node.init.name,ast.ID) and node.init.name.name in ALLOCATORS):
+                 return self.heap_declaration(node,env)
+             if (isinstance(node.init, ast.FuncCall) and isinstance(node.init.name, ast.ID)
+                     and node.init.name.name == 'snprintf'):
+--- /dev/null
++++ test_heap_allocators.py
+@@ -0,0 +1,110 @@
++"""Refutation twins for calloc and element-width allocation (plan 2.1, 2.2).
++
++Two permissions widen here: calloc is recognised, and a heap element may be any
++scalar kind this model carries rather than int alone. Each test pins one edge of
++that, so an allocation whose extent or element type is not established still
++declines instead of producing cells.
++"""
++import pytest
++
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name='f'):
++    functions = state.parsed_functions(code)
++    proof = state.make_proof(functions)
++    with state._RecursionLimit():
++        return proof.call(name, state.full_domain_arguments(proof, name))
++
++
++def bounds(code, name='f'):
++    value = prove(code, name)
++    return (value.low, value.high)
++
++
++def test_calloc_cells_start_defined():
++    # calloc zeroes its storage, so a read before any write is defined.
++    code = ('int f(int s){ int *p = calloc(4, sizeof(int)); if (p == 0) return 0;'
++            ' int v = p[3]; free(p); return v; }')
++    assert bounds(code) == (0, 0)
++
++
++def test_malloc_cells_stay_indeterminate():
++    # malloc leaves storage indeterminate, so the same read must decline.
++    code = ('int f(int s){ int *p = malloc(4 * sizeof(int)); if (p == 0) return 0;'
++            ' int v = p[3]; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_calloc_write_then_read():
++    code = ('int f(int s){ long *p = calloc(3, sizeof(long)); if (p == 0) return 0;'
++            ' p[1] = 7; int v = (int)(p[1] + p[2]); free(p); return v; }')
++    # The null path returns 0, so the joined result spans both outcomes.
++    assert bounds(code) == (0, 7)
++
++
++def test_unsigned_element_width_is_used():
++    code = ('int f(int s){ unsigned *p = calloc(2, sizeof(unsigned)); if (p == 0) return 0;'
++            ' int v = (int)(p[1]); free(p); return v; }')
++    assert bounds(code) == (0, 0)
++
++
++def test_allocation_failure_path_is_kept():
++    # The null result remains a distinct outcome; dereferencing it is not proved.
++    code = 'int f(int s){ int *p = calloc(2, sizeof(int)); return p[0]; }'
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_index_past_the_extent_declines():
++    code = ('int f(int s){ int *p = calloc(2, sizeof(int)); if (p == 0) return 0;'
++            ' int v = p[2]; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_nonconstant_count_declines():
++    code = ('int f(int s){ int n = s & 7; int *p = calloc(n, sizeof(int));'
++            ' if (p == 0) return 0; int v = p[0]; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_byte_total_not_a_multiple_of_the_element_declines():
++    code = ('int f(int s){ int *p = malloc(7); if (p == 0) return 0;'
++            ' int v = p[0]; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_extent_beyond_the_cap_declines():
++    code = ('int f(int s){ int *p = calloc(100000, sizeof(int)); if (p == 0) return 0;'
++            ' int v = p[0]; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_zero_sized_allocation_declines():
++    code = ('int f(int s){ int *p = calloc(0, sizeof(int)); if (p == 0) return 0;'
++            ' free(p); return 0; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_shadowed_allocator_declines():
++    code = ('static void *calloc(unsigned long n, unsigned long w){ return 0; }'
++            'int f(int s){ int *p = calloc(2, sizeof(int)); if (p == 0) return 0;'
++            ' int v = p[0]; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_record_element_still_declines():
++    # A record element needs its own layout; only scalar widths are handled.
++    code = ('struct P { int a; int b; };'
++            'int f(int s){ struct P *p = calloc(2, sizeof(struct P)); if (p == 0) return 0;'
++            ' int v = p[0].a; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)

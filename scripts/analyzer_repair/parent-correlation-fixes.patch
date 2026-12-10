@@ -1,0 +1,201 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -223,6 +223,36 @@
+             return self.value('int', int(value.low == value.high == 0), int(value.low <= 0 <= value.high))
+         if not isinstance(node, ast.BinaryOp):
+             raise Unsupported('side effect or unsupported expression')
++        # Exhaust a small repeated scalar domain before interval evaluation.
++        # Each point preserves C intermediate checks; this is a partition of
++        # the entire input box, not sampling or a task-derived precondition.
++        if not self.exact and node.op in ('+', '-', '*', '/', '%'):
++            names = {}
++            pending = [node]
++            pure = True
++            while pending:
++                child = pending.pop()
++                self.tick()
++                if isinstance(child, ast.ID):
++                    names[child.name] = names.get(child.name, 0) + 1
++                elif not isinstance(child, (ast.BinaryOp, ast.Constant)):
++                    pure = False
++                    break
++                pending.extend(part for _, part in child.children())
++            if pure:
++                candidates = [(env[name].high - env[name].low, name)
++                              for name, count in names.items()
++                              if count > 1 and isinstance(env.get(name), Bounds)
++                              and 0 < env[name].high - env[name].low < MAX_SPLIT]
++                if candidates:
++                    _, name = min(candidates)
++                    original = env[name]
++                    values = []
++                    for point in range(original.low, original.high + 1):
++                        narrowed = dict(env)
++                        narrowed[name] = bounded(original.kind, point, point)
++                        values.append(self.expr(node, narrowed, depth + 1))
++                    return self.joined(values)
+         op = node.op
+         if op in ('&&', '||'):
+             left = ev(node.left)
+@@ -589,41 +619,53 @@
+         concrete input in the entry state.
+         """
+         exits, returned = [], []
++        relational = (step is None and isinstance(cond, self.ast.BinaryOp)
++                      and cond.op in ('<', '<=', '>', '>=')
++                      and isinstance(cond.left, self.ast.ID)
++                      and isinstance(cond.right, self.ast.ID)
++                      and cond.left.name != cond.right.name)
+         frame = Frame(loop=True)
+         scope = set(state)
+         self.frames.append(frame)
+         try:
++            frontier = [state]
+             for iteration in range(MAX_ITERATIONS + 1):
+-                condition = self.expr(cond, state)
+-                if condition.low <= 0 <= condition.high:
+-                    leaving = self.assume(cond, state, False)
+-                    if leaving is not None:
+-                        exits.append(dict(leaving))
+-                        exits = [self.merge_states(exits)]
+-                if condition.low == condition.high == 0:
++                next_frontier = []
++                for state in frontier:
++                    condition = self.expr(cond, state)
++                    if condition.low <= 0 <= condition.high:
++                        leaving = self.assume(cond, state, False)
++                        if leaving is not None:
++                            exits = [self.merge_states(exits + [dict(leaving)])]
++                    if condition.low == condition.high == 0:
++                        continue
++                    if iteration == MAX_ITERATIONS:
++                        raise Unsupported('loop iteration capacity')
++                    entering = self.assume(cond, state, True)
++                    if entering is None:
++                        continue
++                    following, values = self.statement(body, dict(entering))
++                    returned.extend(values)
++                    if len(returned) > 1:
++                        returned = [self.joined(returned)]
++                    following.extend(self.project(frame.continues, scope))
++                    frame.continues = []
++                    if frame.breaks:
++                        exits = [self.merge_states(exits + self.project(frame.breaks, scope))]
++                        frame.breaks = []
++                    for following_state in following:
++                        if step is None:
++                            next_frontier.append(following_state)
++                        else:
++                            next_frontier.extend(self.statement(step, following_state)[0])
++                if not next_frontier:
+                     break
+-                if iteration == MAX_ITERATIONS:
+-                    raise Unsupported('loop iteration capacity')
+-                entering = self.assume(cond, state, True)
+-                if entering is None:
+-                    break
+-                following, values = self.statement(body, dict(entering))
+-                returned.extend(values)
+-                if len(returned) > 1:
+-                    returned = [self.joined(returned)]
+-                # Block locals declared inside the body are out of scope at
+-                # the continue/break target; shadowing is rejected, so the
+-                # remaining names are the same variables as at loop entry.
+-                following.extend(self.project(frame.continues, scope))
+-                frame.continues = []
+-                if frame.breaks:
+-                    exits = [self.merge_states(exits + self.project(frame.breaks, scope))]
+-                    frame.breaks = []
+-                if not following:
+-                    break
+-                state = self.merge_states(following)
+-                if step is not None:
+-                    state = self.statement(step, state)[0][0]
++                # Keep disjoint control histories while the existing state
++                # budget permits; merging remains conservative at capacity.
++                unique = {tuple(sorted(s.items())): s for s in next_frontier}
++                frontier = list(unique.values())
++                if not relational or len(frontier) > MAX_STATES:
++                    frontier = [self.merge_states(frontier)]
+         finally:
+             self.frames.pop()
+         exits.extend(self.project(frame.breaks, scope))
+--- test_v6.py
++++ test_v6.py
+@@ -60,9 +60,18 @@
+     assert 'division' in found['kind']
+ 
+ 
+-def test_binary_search_index_remains_unsupported_not_whitelisted():
++def test_binary_search_index_proved_without_whitelisting():
+     for prefix, name in (('365fd18febbd', 'f_151000001600'), ('bca0aecb0460', 'f_68100')):
+-        assert prove(evidence(prefix), name) is None
++        code = evidence(prefix)
++        assert prove(code, name) is not None
++        assert prove(code.replace(name, 'renamed'), 'renamed') is not None
++        suffix = '0' if prefix.startswith('365') else '4'
++        midpoint = f'lo_{suffix} + (hi_{suffix} - lo_{suffix}) / 2'
++        assert midpoint in code
++        assert prove(code.replace(midpoint, midpoint + ' + 13'), name) is None
++        update = f'lo_{suffix} = mid_{suffix} + 1'
++        assert update in code
++        assert prove(code.replace(update, f'lo_{suffix} = lo_{suffix}'), name) is None
+ 
+ 
+ def test_heap_char_buffer_and_pointer_rows_remain_unsupported():
+@@ -109,7 +118,7 @@
+     ('int c = 0; for (int i = 0; i < 10; ++i) { if (i == x) return -1; ++c; } return c;', (-1, 10)),
+     ('int n = ((x % 5) + 5) % 5; int c = 0; for (int i = 0; i < n; ++i) { ++c; } return c;', (0, 4)),
+     ('int v = ((x % 5) + 5) % 5; switch (v) { case 0: v = 7; break; case 1: return 9; default: break; } return v;', (0, 9)),
+-    ('int a = ((x % 7) + 7) % 7 + 1; int b = ((x % 3) + 3) % 3 + 1; return a % b + a / b;', (0, 9)),
++    ('int a = ((x % 7) + 7) % 7 + 1; int b = ((x % 3) + 3) % 3 + 1; return a % b + a / b;', (1, 7)),
+     ('int a = ((x % 7) + 7) % 7; int b = ((x % 3) + 3) % 3 - 5; return a % b;', (0, 4)),
+     ('long v = (long)x + 1; return (int)(v % 60);', (-59, 59)),
+     ('const int w = 8; return w * 2;', (16, 16)),
+@@ -223,10 +232,15 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 229
+-    # The genuine INT_MIN / -1 defect and the binary-search rows never complete.
++    assert len(complete) == 231
++    # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+-    assert not {'2031370e4c5e', '365fd18febbd', 'bca0aecb0460'} & keys
++    assert '2031370e4c5e' not in keys
++    assert {'365fd18febbd', 'bca0aecb0460'} <= keys
++    old = json.loads((CATALOG.parent / 'fable-run/working/catalog-v4-v6.json').read_text())
++    previous = {(r['key'], p['function']) for r in old['rows']
++                for p in r['roots'] if 'return_bounds' in p}
++    assert previous <= set(complete)
+ 
+ 
+ def test_long_parameters_are_proved_over_the_full_long_domain():
+--- /dev/null
++++ test_parent_closure.py
+@@ -0,0 +1,25 @@
++from test_state_proof import prove
++from test_v6 import witness
++
++def test_refined_quotient_remainder_bounds_match_exhaustive_reference():
++    code = 'int f(int x) { int a = ((x%7)+7)%7+1; int b = ((x%3)+3)%3+1; return a%b+a/b; }'
++    expected = [a % b + a // b for a in range(1,8) for b in range(1,4)]
++    assert prove(code, 'f')['return_bounds'] == [min(expected), max(expected)]
++
++def test_concrete_overflow_witness_survives_partitioning():
++    assert witness('int f(int x) { return (x+1)-x; }', 'f') is not None
++
++def test_relational_loop_without_progress_cannot_prove():
++    assert prove('int f(int x) { int lo=0,hi=12; while(lo<=hi) { if(x) lo=lo; else hi=hi; } return 0; }', 'f') is None
++
++def test_repeated_scalar_correlation_covers_entire_domain():
++    code = 'int f(int x) { int n = x % 13; int a[13] = {0}; if(n < 0) n = -n; return a[n + (12-n)/2]; }'
++    assert prove(code, 'f') is not None
++
++def test_correlated_index_unsafe_twin_remains_blocked():
++    code = 'int f(int x) { int n = x % 13; int a[13] = {0}; if(n < 0) n = -n; return a[n + (14-n)/2]; }'
++    assert prove(code, 'f') is None
++
++def test_cancellation_does_not_hide_intermediate_overflow():
++    code = 'int f(int x) { if(x < 2147483640) return 0; return (x+8)-x; }'
++    assert prove(code, 'f') is None

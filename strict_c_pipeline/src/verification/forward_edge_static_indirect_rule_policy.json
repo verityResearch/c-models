@@ -1,0 +1,1 @@
+{"backend":"held-static-rip-relocation-rules-x86_64-v1","binding_kind":"descriptor_bound_static_candidate","policy_name":"phase1d5-static-rip-relocation-rules-v1","require_addend_zero":true,"require_eager_jump_slot":true,"require_rela":true,"require_strong_ordinary_function":true,"schema_version":1,"supported_control_classes":["glob_dat","jump_slot","symbol_code_pointer"]}

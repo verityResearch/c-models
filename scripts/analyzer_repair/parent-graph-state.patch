@@ -1,0 +1,537 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -1254,6 +1254,15 @@
+         return _prove_function_state(code, name)
+ 
+ 
++def make_proof(functions,exact=False):
++    from pycparser import c_ast
++    if any(isinstance(field.type,c_ast.PtrDecl) for record in getattr(functions,'records',{}).values()
++           for field in record.decls):
++        from .forced_edge_graph import GraphProof
++        return GraphProof(functions,exact)
++    return StateProof(functions,exact)
++
++
+ def full_domain_arguments(proof, name):
+     """Every declared integer parameter over its complete pinned type domain."""
+     parameters = proof.functions[name].decl.type.args.params
+@@ -1266,7 +1275,7 @@
+ def _prove_function_state(code, name):
+     try:
+         functions = parsed_functions(code)
+-        proof = StateProof(functions)
++        proof = make_proof(functions)
+         if name not in functions:
+             return None
+         arguments = full_domain_arguments(proof, name)
+--- /dev/null
++++ forced_edge_graph.py
+@@ -0,0 +1,312 @@
++"""Bounded persistent heap graph for code-derived linked-record proofs.
++
++Every allocation has distinct identity. Branches own immutable heap snapshots;
++neither list shape nor ownership is inferred from helper names or task prose.
++"""
++from dataclasses import dataclass
++from . import forced_edge_state as s
++
++HEAP = '@graph_heap'
++MAX_OBJECTS = 64
++
++@dataclass(frozen=True)
++class Ref:
++    kind: str
++    index: int | None
++    readonly: bool = False
++
++    @property
++    def low(self):
++        return int(self.index is not None)
++
++    @property
++    def high(self):
++        return self.low
++
++@dataclass(frozen=True)
++class Heap:
++    objects: tuple = ()
++
++class GraphProof(s.StateProof):
++    def __init__(self,functions,exact=False):
++        super().__init__(functions,exact)
++        self.graph_returns = None
++
++    def type_names(self,typ):
++        a=self.ast
++        if isinstance(typ,a.PtrDecl):
++            if typ.quals:
++                raise s.Unsupported('qualified graph pointer')
++            return 'ptr:'+self.type_names(typ.type)
++        if isinstance(typ,a.TypeDecl) and isinstance(typ.type,a.Struct) and typ.quals == ['const']:
++            typ=a.TypeDecl(typ.declname,[],typ.align,typ.type)
++        if (isinstance(typ,a.TypeDecl) and isinstance(typ.type,a.IdentifierType)
++                and typ.type.names == ['void']):
++            return 'void'
++        return super().type_names(typ)
++
++    def scalar_type(self,decl):
++        if isinstance(decl.type,self.ast.PtrDecl):
++            if decl.storage or decl.funcspec:
++                raise s.Unsupported('decorated graph pointer')
++            return self.type_names(decl.type)
++        return super().scalar_type(decl)
++
++    def convert(self,kind,value,readonly=False):
++        if kind.startswith('ptr:'):
++            if isinstance(value,s.Bounds) and value.low == value.high == 0:
++                value=Ref('ptr:void',None)
++            if not isinstance(value,Ref) or value.index is not None and value.kind != kind:
++                raise s.Unsupported('incompatible graph pointer conversion')
++            if value.readonly and not readonly:
++                raise s.Unsupported('discarded graph const qualification')
++            return Ref(kind,value.index,readonly)
++        if not isinstance(value,s.Bounds):
++            raise s.Unsupported('pointer used as scalar')
++        return self.value(kind,value.low,value.high)
++
++    def pointee_const(self,typ):
++        return isinstance(typ,self.ast.PtrDecl) and getattr(typ.type,'quals',[]) == ['const']
++
++    def graph_record(self,ref,env):
++        heap=env[HEAP]
++        if (not isinstance(ref,Ref) or ref.index is None or ref.index >= len(heap.objects)
++                or heap.objects[ref.index] is None):
++            raise s.Unsupported('null, dangling or unknown graph dereference')
++        record=heap.objects[ref.index]
++        if ref.kind != 'ptr:'+record.kind:
++            raise s.Unsupported('graph effective type mismatch')
++        return record
++
++    def read(self,name,env):
++        value=env.get(name)
++        if isinstance(value,Ref):
++            if value.index is not None:
++                self.graph_record(value,env)
++            return value
++        return super().read(name,env)
++
++    def new_record(self,kind):
++        definition=self.record_definitions[kind]
++        if not 1 <= len(definition.decls) <= s.MAX_STATES:
++            raise s.Unsupported('graph record capacity')
++        fields=[]
++        for field in definition.decls:
++            if field.bitsize is not None or field.name in dict(fields) or field.quals or self.pointee_const(field.type):
++                raise s.Unsupported('graph bitfield or duplicate member')
++            typ=self.scalar_type(field)
++            if typ not in (*s.INTEGER_KINDS,'size_t') and not typ.startswith('ptr:record:'):
++                raise s.Unsupported('unsupported graph member')
++            fields.append((field.name,s.Uninit(typ)))
++        return s.Record(kind,tuple(fields))
++
++    def joined(self,values):
++        if values and all(isinstance(v,Ref) and v == values[0] for v in values):
++            return values[0]
++        if values and all(isinstance(v,s.Record) and v.kind == values[0].kind for v in values):
++            fields=[]
++            for index,(name,_) in enumerate(values[0].fields):
++                items=[v.fields[index][1] for v in values]
++                value=s.Uninit(items[0].kind) if any(isinstance(v,s.Uninit) for v in items) else self.joined(items)
++                fields.append((name,value))
++            return s.Record(values[0].kind,tuple(fields))
++        if any(isinstance(v,Ref) for v in values):
++            raise s.Unsupported('unresolved graph alias join')
++        return super().joined(values)
++
++    def merge_states(self,states):
++        if not states or any(set(v)!=set(states[0]) for v in states):
++            raise s.Unsupported('incompatible graph states')
++        heaps=[v[HEAP] for v in states]
++        if len({len(h.objects) for h in heaps}) != 1:
++            raise s.Unsupported('incompatible allocation histories')
++        objects=[]
++        for items in zip(*(h.objects for h in heaps)):
++            if all(v is None for v in items):
++                objects.append(None)
++            elif any(v is None for v in items):
++                raise s.Unsupported('incompatible graph lifetime join')
++            else:
++                objects.append(self.joined(items))
++        refs={name for name,value in states[0].items() if isinstance(value,Ref)}
++        scalar=[{k:v for k,v in state.items() if k not in refs and k!=HEAP} for state in states]
++        merged=super().merge_states(scalar)
++        merged[HEAP]=Heap(tuple(objects))
++        for name in refs:
++            merged[name]=self.joined([state[name] for state in states])
++        return merged
++
++    def expr(self,node,env,depth=0):
++        a=self.ast
++        if self.null_constant(node):
++            # Plain integer zero remains an integer except in pointer conversion.
++            if isinstance(node,a.Cast):
++                return Ref('ptr:void',None)
++        if isinstance(node,a.StructRef) and node.type=='->':
++            record=self.graph_record(self.expr(node.name,env,depth+1),env)
++            value=dict(record.fields).get(node.field.name)
++            if isinstance(value,s.Uninit) or value is None:
++                raise s.Unsupported('uninitialized graph member')
++            return value
++        if isinstance(node,a.UnaryOp) and node.op=='!' and isinstance(node.expr,a.ID) and isinstance(env.get(node.expr.name),Ref):
++            value=self.read(node.expr.name,env)
++            return self.value('int',int(value.index is None),int(value.index is None))
++        if isinstance(node,a.BinaryOp) and node.op in ('==','!='):
++            left,right=self.expr(node.left,env,depth+1),self.expr(node.right,env,depth+1)
++            if isinstance(left,Ref) or isinstance(right,Ref):
++                if not isinstance(left,Ref):left=self.convert(right.kind,left)
++                if not isinstance(right,Ref):right=self.convert(left.kind,right)
++                if left.index is not None:self.graph_record(left,env)
++                if right.index is not None:self.graph_record(right,env)
++                result=(left.index == right.index) == (node.op=='==')
++                return self.value('int',int(result),int(result))
++        if isinstance(node,a.FuncCall) and isinstance(node.name,a.ID) and node.name.name in self.functions:
++            results=self.invoke(node,env)
++            if any(heap != env[HEAP] for _,heap in results):
++                raise s.Unsupported('effectful nested graph expression')
++            return self.joined([value for value,_ in results])
++        return super().expr(node,env,depth)
++
++    def assign(self,target,value,env):
++        a=self.ast
++        if isinstance(target,a.ID) and isinstance(env.get(target.name),Ref):
++            old=env[target.name]
++            env[target.name]=self.convert(old.kind,value,old.readonly)
++            return
++        if isinstance(target,a.StructRef) and target.type=='->':
++            ref=self.expr(target.name,env)
++            record=self.graph_record(ref,env)
++            if ref.readonly:raise s.Unsupported('write through const graph pointer')
++            fields=dict(record.fields)
++            if target.field.name not in fields:raise s.Unsupported('unknown graph field')
++            old=fields[target.field.name]
++            fields[target.field.name]=self.convert(old.kind,value)
++            objects=list(env[HEAP].objects)
++            objects[ref.index]=s.Record(record.kind,tuple(fields.items()))
++            env[HEAP]=Heap(tuple(objects))
++            return
++        return super().assign(target,value,env)
++
++    def invoke(self,call,env):
++        name=call.name.name
++        if name in env:raise s.Unsupported('shadowed graph callee')
++        args=[] if call.args is None else [self.expr(arg,env) for arg in call.args.exprs]
++        return self.execute(name,args,env[HEAP])
++
++    def execute(self,name,args,heap):
++        self.tick()
++        if name not in self.functions or self.stack.count(name)>=s.MAX_RECURSION:
++            raise s.Unsupported('graph call depth or unknown function')
++        if name not in self.stack and len(set(self.stack))>=s.MAX_CALL_DEPTH:
++            raise s.Unsupported('graph call depth')
++        self.summary_attempts+=1
++        if self.summary_attempts>s.MAX_SUMMARIES:raise s.Unsupported('graph call capacity')
++        function=self.functions[name]
++        params=function.decl.type.args.params
++        if len(params)!=len(args):raise s.Unsupported('graph arity mismatch')
++        env={HEAP:heap}
++        for param,value in zip(params,args):
++            if param.name in env:raise s.Unsupported('duplicate graph parameter')
++            env[param.name]=self.convert(self.scalar_type(param),value,self.pointee_const(param.type))
++        saved=self.frames,self.graph_returns
++        self.frames,self.graph_returns=[],[]
++        self.stack.append(name)
++        try:
++            states,_=self.sequence(function.body.block_items or [],env)
++            if self.type_names(function.decl.type.type)=='void':
++                self.graph_returns.extend((self.value('int',0,0),state[HEAP]) for state in states)
++            elif states:raise s.Unsupported('missing graph return')
++            result=self.graph_returns
++        finally:
++            self.stack.pop()
++            self.frames,self.graph_returns=saved
++        if not result:raise s.Unsupported('no graph return path')
++        self.effect_reached.add(name)
++        # Equal heap snapshots permit scalar-result joins without losing any
++        # heap/value dependency. Keep pointer identities and other heaps apart.
++        groups={}
++        for value,heap in result:
++            key=(heap,value.kind if isinstance(value,s.Bounds) else value)
++            groups.setdefault(key,[]).append(value)
++        return [(self.joined(values),key[0]) for key,values in groups.items()]
++
++    def call(self,name,arguments):
++        if self.exact:raise s.Unsupported('graph witnesses not implemented')
++        if self.type_names(self.functions[name].decl.type.type) not in s.INTEGER_KINDS:
++            raise s.Unsupported('unsupported graph root return type')
++        outcomes=self.execute(name,arguments,Heap())
++        if any(any(record is not None for record in heap.objects) for _,heap in outcomes):
++            raise s.Unsupported('graph allocations remain live at root return')
++        return self.joined([value for value,_ in outcomes])
++
++    def statement(self,node,env):
++        a=self.ast
++        if isinstance(node,a.Decl) and node.name in env:
++            raise s.Unsupported('shadowed graph declaration')
++        if isinstance(node,a.Decl) and isinstance(node.type,a.PtrDecl):
++            if node.name in env:raise s.Unsupported('shadowed graph declaration')
++            kind=self.scalar_type(node)
++            if not kind.startswith('ptr:record:'):raise s.Unsupported('unsupported graph pointer kind')
++            if isinstance(node.init,a.FuncCall) and isinstance(node.init.name,a.ID) and node.init.name.name=='malloc':
++                if 'malloc' in env or 'malloc' in self.functions or node.init.args is None or len(node.init.args.exprs)!=1:
++                    raise s.Unsupported('unsupported graph allocator')
++                size=node.init.args.exprs[0]
++                if not (isinstance(size,a.UnaryOp) and size.op=='sizeof' and isinstance(size.expr,a.UnaryOp)
++                        and size.expr.op=='*' and isinstance(size.expr.expr,a.ID) and size.expr.expr.name==node.name):
++                    raise s.Unsupported('graph allocation size not tied to pointed type')
++                heap=env[HEAP]
++                if len(heap.objects)>=MAX_OBJECTS:raise s.Unsupported('graph object capacity')
++                good,bad=dict(env),dict(env)
++                good[node.name]=Ref(kind,len(heap.objects),self.pointee_const(node.type))
++                good[HEAP]=Heap(heap.objects+(self.new_record(kind[4:]),))
++                bad[node.name]=Ref(kind,None,self.pointee_const(node.type))
++                return [good,bad],[]
++            if isinstance(node.init,a.FuncCall) and isinstance(node.init.name,a.ID) and node.init.name.name in self.functions:
++                outcomes=self.invoke(node.init,env)
++                result=[]
++                for value,heap in outcomes:
++                    state=dict(env);state[HEAP]=heap
++                    state[node.name]=self.convert(kind,value,self.pointee_const(node.type))
++                    result.append(state)
++                return result,[]
++            if node.init is None:raise s.Unsupported('uninitialized graph pointer')
++            env[node.name]=self.convert(kind,self.expr(node.init,env),self.pointee_const(node.type))
++            return [env],[]
++        if isinstance(node,a.Decl) and isinstance(node.init,a.FuncCall) and isinstance(node.init.name,a.ID) and node.init.name.name in self.functions:
++            kind=self.scalar_type(node)
++            results=[]
++            for value,heap in self.invoke(node.init,env):
++                state=dict(env);state[HEAP]=heap;state[node.name]=self.convert(kind,value)
++                results.append(state)
++            return results,[]
++        if isinstance(node,a.FuncCall) and isinstance(node.name,a.ID):
++            if node.name.name=='free':
++                if 'free' in env or 'free' in self.functions or node.args is None or len(node.args.exprs)!=1:
++                    raise s.Unsupported('unsupported graph free')
++                ref=self.expr(node.args.exprs[0],env)
++                if not isinstance(ref,Ref):raise s.Unsupported('invalid graph free')
++                if ref.index is None:return [env],[]
++                self.graph_record(ref,env)
++                if ref.readonly:raise s.Unsupported('const graph free')
++                objects=list(env[HEAP].objects);objects[ref.index]=None;env[HEAP]=Heap(tuple(objects))
++                return [env],[]
++            if node.name.name in self.functions:
++                return [{**env,HEAP:heap} for _,heap in self.invoke(node,env)],[]
++        if isinstance(node,a.Return):
++            typ=self.functions[self.stack[-1]].decl.type.type
++            kind=self.type_names(typ)
++            value=self.value('int',0,0) if kind=='void' and node.expr is None else self.convert(kind,self.expr(node.expr,env),self.pointee_const(typ))
++            if len(self.graph_returns)>=s.MAX_SUMMARIES:raise s.Unsupported('graph return capacity')
++            self.graph_returns.append((value,env[HEAP]))
++            return [],[]
++        if isinstance(node,a.For) and isinstance(node.next,a.Assignment):
++            if not isinstance(node.init,a.DeclList) or len(node.init.decls)!=1:
++                raise s.Unsupported('unsupported graph traversal initializer')
++            decl=node.init.decls[0]
++            if not isinstance(decl.type,a.PtrDecl):raise s.Unsupported('unsupported graph traversal type')
++            states,_=self.statement(decl,dict(env))
++            if len(states)!=1:raise s.Unsupported('ambiguous graph traversal start')
++            exits,values=self.loop(node.cond,node.stmt,node.next,states[0])
++            for state in exits:state.pop(decl.name,None)
++            return exits,values
++        return super().statement(node,env)
+--- test_nested_bounds.py
++++ test_nested_bounds.py
+@@ -25,6 +25,7 @@
+ sys.modules['src.verification.forced_edge_bounds'] = sys.modules['forced_edge_bounds']
+ load('src.verification.forced_edge_worklist', HERE / 'forced_edge_worklist.py')
+ load('src.verification.forced_edge_state', HERE / 'forced_edge_state.py')
++load('src.verification.forced_edge_graph', HERE / 'forced_edge_graph.py')
+ draft = load('src.verification.forced_edge_audit_draft', HERE / 'forced_edge_audit.py')
+ baseline = load('src.verification.forced_edge_audit_baseline',
+                 REPO / 'strict_c_pipeline/src/verification/forced_edge_audit.py')
+--- compare_all.py
++++ compare_all.py
+@@ -42,7 +42,7 @@
+     for name, function in functions.items():
+         if function.decl.storage:
+             continue
+-        proof = state.StateProof(functions)
++        proof = state.make_proof(functions)
+         record = {'function': name}
+         try:
+             value = proof.call(name, state.full_domain_arguments(proof, name))
+--- catalog_state.py
++++ catalog_state.py
+@@ -26,7 +26,7 @@
+     for name, function in functions.items():
+         if function.decl.storage:
+             continue
+-        proof = state.StateProof(functions)
++        proof = state.make_proof(functions)
+         record = {'function': name}
+         try:
+             with state._RecursionLimit():
+--- test_v6.py
++++ test_v6.py
+@@ -231,7 +231,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 246
++    assert len(complete) == 254
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+@@ -240,6 +240,13 @@
+     previous = {(r['key'], p['function']) for r in old['rows']
+                 for p in r['roots'] if 'return_bounds' in p}
+     assert previous <= set(complete)
++    assert {
++        '02cfae08ee53', '0e54abfd9192', '365fd18febbd', '4369d3d54566',
++        '4d4621b747ca', '52dd0a2a79ea', '5b537015eb8f', '712108d66dcd',
++        '721803bf27af', '90fb3b1fa829', '9e0423bc0de4', 'a67905e2259c',
++        'bca0aecb0460', 'd276d9da468b', 'eac3e26d8cd1', 'ed590e444cc9',
++        'f434c878d037',
++    } <= keys
+ 
+ 
+ def test_long_parameters_are_proved_over_the_full_long_domain():
+--- /dev/null
++++ test_graph_state.py
+@@ -0,0 +1,119 @@
++from test_state_proof import prove
++from test_v6 import evidence
++from unittest.mock import patch
++import pytest
++import re
++from src.verification import forced_edge_graph as graph
++from src.verification import forced_edge_state as state
++
++SAFE='struct N {int v;struct N *next;}; int f(int x) {struct N *p=malloc(sizeof *p);if(p==0)return -1;p->v=7;p->next=0;int n=p->v;free(p);return n;}'
++
++def test_one_graph_object():
++    assert prove(SAFE,'f')['return_bounds']==[-1,7]
++
++def test_alias_lifetime_is_shared():
++    code=SAFE.replace('int n=p->v;','struct N *q=p;int n=q->v;').replace('return n;','return q->v;')
++    assert prove(code,'f') is None
++
++def test_graph_push_fold_cleanup():
++    assert prove(evidence('a3f692afbcf8'),'f_96114') is not None
++
++
++@pytest.mark.parametrize('old,new', [
++    ('if(p==0)return -1;', ''),
++    ('p->v=7;', ''),
++    ('p->v=7;', 'p->v=x+1;'),
++    ('free(p);', ''),
++    ('free(p);', 'free(p);free(p);'),
++    ('return n;', 'return p->v;'),
++    ('return n;', 'return p==0;'),
++    ('p->next=0;', 'p->next=p;'),
++    ('int n=p->v;', 'int n=p->next->v;'),
++    ('sizeof *p', '1'),
++    ('struct N *p=malloc', 'const struct N *p=malloc'),
++    ('int n=p->v;', 'const struct N *q=p;q->v=3;int n=p->v;'),
++    ('int n=p->v;', 'const struct N *q=p;struct N *r=q;int n=r->v;'),
++    ('int n=p->v;', 'struct N *q=p;free(q);int n=p->v;'),
++    ('int n=p->v;', 'while(p){p=p->next;}int n=0;'),
++])
++def test_bad_graphs_cannot_acquire_a_proof(old,new):
++    # A self link alone is legal; exercise its nonterminating traversal.
++    code=SAFE.replace(old,new)
++    if new=='p->next=p;':code=code.replace('int n=p->v;','while(p){p=p->next;}int n=0;')
++    assert prove(code,'f') is None
++
++
++def test_alias_writes_are_visible():
++    code=SAFE.replace('int n=p->v;','struct N *q=p;q->v=11;int n=p->v;')
++    assert prove(code,'f')['return_bounds']==[-1,11]
++
++
++def test_const_borrow_can_read():
++    code=SAFE.replace('int n=p->v;','const struct N *q=p;int n=q->v;')
++    assert prove(code,'f')['return_bounds']==[-1,7]
++
++
++def test_null_free_and_distinct_allocation_identity():
++    code=SAFE.replace('int n=p->v;', '''
++        struct N *q=malloc(sizeof *q);
++        if(q==0){free(p);return -1;}
++        int n=p==q;free(q);''')
++    assert prove(code,'f')['return_bounds']==[-1,0]
++    assert prove(SAFE.replace('if(p==0)return -1;', 'if(p==0){free(p);return -1;}'),'f') is not None
++
++
++def test_effectful_helper_updates_shared_heap():
++    code=SAFE.replace('int f(int x)', 'static void set(struct N *p){p->v=13;} int f(int x)')
++    code=code.replace('int n=p->v;', 'set(p);int n=p->v;')
++    assert prove(code,'f')['return_bounds']==[-1,13]
++
++
++def test_effectful_expression_is_not_treated_as_pure():
++    code=SAFE.replace('int f(int x)', 'static int set(struct N *p){p->v=13;return 1;} int f(int x)')
++    code=code.replace('int n=p->v;', 'int n=set(p)+p->v;')
++    assert prove(code,'f') is None
++
++
++@pytest.mark.parametrize('budget,value', [('MAX_OBJECTS',0),('MAX_WORK',10),('MAX_RECURSION',1),('MAX_SUMMARIES',1)])
++def test_graph_budget_exhaustion_fails_closed(budget,value):
++    owner=graph if budget=='MAX_OBJECTS' else state
++    with patch.object(owner,budget,value):
++        assert prove(evidence('a3f692afbcf8'),'f_96114') is None
++
++
++def test_recursive_predicate_does_not_expand_identical_heap_paths():
++    assert prove(evidence('90f557bef83e'),'f_49786') is not None
++
++
++@pytest.mark.parametrize('key,name', [
++    ('43613a59c999','f_23504'), ('664b5ef4740a','f_71855'),
++    ('90f557bef83e','f_49786'), ('9f7ec881a87f','f_59833'),
++    ('a3f692afbcf8','f_96114'), ('cc6106c6c2b7','f_40232'),
++    ('edd277174eb7','f_47035'), ('f053fc488d13','f_30917'),
++])
++def test_catalog_graph_roots_and_missing_cleanup(key,name):
++    code=evidence(key)
++    assert prove(code,name) is not None
++    assert 'free(' in code
++    # These fixtures free plain local pointer identifiers. Empty statements
++    # preserve valid supported syntax, isolating the ownership failure.
++    leaking=re.sub(r'\bfree\(\s*[A-Za-z_]\w*\s*\)\s*;', ';', code)
++    assert leaking!=code and 'free(' not in leaking
++    assert prove(leaking,name) is None
++
++
++def test_partially_initialized_member_and_conditional_cleanup():
++    assert prove(SAFE.replace('p->v=7;', 'if(x)p->v=7;'),'f') is None
++    assert prove(SAFE.replace('free(p);', 'if(x)free(p);'),'f') is None
++
++
++def test_helper_free_invalidates_callers_aliases():
++    code=SAFE.replace('int f(int x)', 'static void drop(struct N *p){free(p);} int f(int x)')
++    assert prove(code.replace('free(p);return n;', 'drop(p);return p->v;'),'f') is None
++
++
++def test_different_heap_results_keep_scalar_binding():
++    code=SAFE.replace('int f(int x)', '''static int branch(struct N *p,int x){
++        if(x){p->v=4;return 2;}p->v=9;return 3;} int f(int x)''')
++    code=code.replace('int n=p->v;', 'int k=branch(p,x);int n=p->v/k;')
++    assert prove(code,'f')['return_bounds']==[-1,3]
+--- gap_ledger.py
++++ gap_ledger.py
+@@ -20,11 +20,11 @@
+     'unsupported array declaration':
+         'char buffer filled by snprintf: library call and char arithmetic are not modelled',
+     'unsupported scalar declaration':
+-        'pointer, enum or other declarator outside supported owned int-buffer and value-record contracts',
++        'declarator outside supported owned int-buffer, value-record and bounded linked-heap contracts; inspect exact source',
+     'unsupported scalar type':
+         'type outside modeled signed scalar and checked unsigned-conversion subset',
+     'uninitialized or non-scalar read':
+-        'array passed by pointer to a helper: caller storage mutation is not modelled',
++        'indeterminate scalar or storage read outside the selected engine contract; linked-heap helper array borrowing remains unsupported',
+     'array index not proven in bounds':
+         'binary-search midpoint needs a relational (lo <= hi) domain; intervals cannot bound it',
+     'unsupported operator or divisor':

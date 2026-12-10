@@ -1,0 +1,653 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -80,6 +80,20 @@
+     kind: str = ''
+ 
+ 
++@dataclass(frozen=True)
++class PointerCell:
++    """A borrowed pointer-to-pointer: the caller's own pointer variable.
++
++    The cell holds the NAME of the callee-local binding that mirrors the
++    caller's array, so `*p` reads the array and `*p = q` rebinds it. On return
++    the mirrored binding is written back to the caller's variable, which is how
++    a helper that grows a buffer hands the new block to its caller.
++    """
++    base: str
++    kind: str
++    readonly: bool = False
++
++
+ class FunctionTable(dict):
+     def __init__(self):
+         super().__init__()
+@@ -95,7 +109,7 @@
+ NUMERIC_KINDS = (*INTEGER_KINDS, *UNSIGNED_LIMITS)
+ # Allocator name to its argument count. calloc(n, size) states the element
+ # count separately; malloc(size) states only the byte total.
+-ALLOCATORS = {'malloc': 1, 'calloc': 2}
++ALLOCATORS = {'malloc': 1, 'calloc': 2, 'realloc': 2}
+ # Plain char signedness is implementation-defined. The pinned GCC x86-64 Linux
+ # oracle makes it signed; a model where that does not hold must refuse the proof
+ # rather than assume it, exactly as the LP64 guard refuses a different int model.
+@@ -325,6 +339,11 @@
+         # Every name ever bound as a block-scope enumerator in this analysis.
+         # Writes to such a name abstain even after its block ends: conservative.
+         self.local_enum_constants = set()
++        self.effect_temp = 0
++        # Names of the callee-local blocks that mirror a caller's pointer through
++        # a pointer cell. They are owned by the caller, so they are neither
++        # leaked at return nor freeable here, yet realloc may retire them.
++        self.cell_mirrors = set()
+         self.effect_reached = set()
+         self.record_definitions = {f'record:global:{name}':node
+                                    for name,node in getattr(functions,'records',{}).items()}
+@@ -490,6 +509,38 @@
+             raise Unsupported('unproven allocation extent')
+         return count.low
+ 
++    def reallocation(self, node, call, kind, width, env):
++        """`T *q = realloc(old, n * sizeof(T))`.
++
++        The new block keeps the old initialized prefix and the old block is
++        released on success, so any later use of it declines as a use after
++        free. On the null path the old block is untouched, exactly as C leaves
++        it. A shrink truncates the prefix; growth leaves the tail indeterminate.
++        """
++        ast = self.ast
++        old_alias = self.pointer_value(call.args.exprs[0], env)
++        old_base, old = None, None
++        if old_alias is not None:
++            old_base = old_alias.base
++            old = env.get(old_base)
++            if (not isinstance(old, Array) or not (old.heap or old_base in self.cell_mirrors)
++                    or old.kind != kind or old_alias.offset):
++                raise Unsupported('realloc of storage that is not a whole heap block')
++        elif not self.null_constant(call.args.exprs[0]):
++            raise Unsupported('realloc of an unknown pointer')
++        size = self.expr(call.args.exprs[1], env)
++        if size.low != size.high or size.low % width or not width <= size.low <= width * MAX_ARRAY:
++            raise Unsupported('unproven allocation extent')
++        count = size.low // width
++        prefix = tuple(old.cells[:count]) if old is not None else ()
++        cells = prefix + (None,) * (count - len(prefix))
++        allocated, failed = dict(env), dict(env)
++        allocated[node.name] = Array(cells, kind, True)
++        if old_base is not None:
++            allocated[old_base] = PointerState(kind, 'freed')
++        failed[node.name] = PointerState(kind, 'null')
++        return [allocated, failed], []
++
+     def heap_declaration(self, node, env):
+         ast = self.ast
+         call = node.init
+@@ -522,6 +573,8 @@
+         width = SCALAR_BYTES.get(kind)
+         if width is None or kind not in (*INTEGER_KINDS, *UNSIGNED_LIMITS, *CHAR_KINDS):
+             raise Unsupported('unsupported allocated element type')
++        if allocator == 'realloc':
++            return self.reallocation(node, call, kind, width, env)
+         requested = [self.expr(argument, typing) for argument in call.args.exprs]
+         if any(value.low != value.high for value in requested):
+             raise Unsupported('unproven allocation extent')
+@@ -565,6 +618,16 @@
+             if node.op=='sizeof':return 'size_t'
+             if node.op=='!':return 'int'
+             if node.op in ('+','-','~'):return kind(node.expr)
++            if node.op=='*' and isinstance(node.expr,a.ID):
++                held=env.get(node.expr.name)
++                if isinstance(held,PointerCell):held=env.get(held.base)
++                if isinstance(held,Array):return 'int' if held.kind in CHAR_KINDS else held.kind
++        if isinstance(node,a.ArrayRef):
++            holder=node.name
++            if (isinstance(holder,a.UnaryOp) and holder.op=='*' and isinstance(holder.expr,a.ID)
++                    and isinstance(env.get(holder.expr.name),PointerCell)):
++                holder=a.ID(env[holder.expr.name].base)
++            node=a.ArrayRef(holder,node.subscript)
+         if isinstance(node,a.ArrayRef) and isinstance(node.name,a.ID):
+             array=env.get(node.name.name)
+             if isinstance(array,Array):return 'int' if array.kind=='char' else array.kind
+@@ -899,6 +962,13 @@
+         the access.
+         """
+         ast = self.ast
++        if (isinstance(node, ast.UnaryOp) and node.op == '*' and isinstance(node.expr, ast.ID)
++                and isinstance(env.get(node.expr.name), PointerCell)):
++            cell = env[node.expr.name]
++            base = env.get(cell.base)
++            if isinstance(base, Array):
++                return Slice(cell.base, 0, cell.readonly, base.kind)
++            return None
+         if isinstance(node, ast.ID):
+             target = env.get(node.name)
+             if isinstance(target, Slice):
+@@ -964,9 +1034,13 @@
+             low = outer.low * block.row + inner.low
+             high = outer.high * block.row + inner.high
+             return block.cells, low, high
+-        if not isinstance(node.name, ast.ID):
++        holder = node.name
++        if (isinstance(holder, ast.UnaryOp) and holder.op == '*' and isinstance(holder.expr, ast.ID)
++                and isinstance(env.get(holder.expr.name), PointerCell)):
++            holder = ast.ID(env[holder.expr.name].base)
++        if not isinstance(holder, ast.ID):
+             raise Unsupported('nonlocal or aliased array')
+-        target = env.get(node.name.name)
++        target = env.get(holder.name)
+         shift = 0
+         if isinstance(target, Slice):
+             # Resolve through the alias to whatever its base is bound to now.
+@@ -1173,6 +1247,10 @@
+             holder = lvalue.name
+             while isinstance(holder, ast.ArrayRef):
+                 holder = holder.name
++            if (isinstance(holder, ast.UnaryOp) and holder.op == '*' and isinstance(holder.expr, ast.ID)
++                    and isinstance(env.get(holder.expr.name), PointerCell)):
++                # Element constness is carried by the mirrored block itself.
++                holder = ast.ID(env[holder.expr.name].base)
+             if not isinstance(holder, ast.ID):
+                 raise Unsupported('nonlocal or aliased array')
+             if holder.name in self.readonly_arrays:
+@@ -1205,6 +1283,75 @@
+         else:
+             raise Unsupported('nonlocal or indirect assignment')
+ 
++    def effect_call_in(self, expression):
++        """The single effect helper call inside a condition, or None."""
++        ast = self.ast
++        found = []
++        pending = [expression]
++        while pending:
++            part = pending.pop()
++            if isinstance(part, ast.FuncCall) and self.effect_function(part) is not None:
++                found.append(part)
++            pending.extend(child for _, child in part.children())
++        if len(found) > 1:
++            raise Unsupported('several effect calls in one condition')
++        return found[0] if found else None
++
++    def if_with_effect(self, node, call, env):
++        """`if (... helper(&x) ...)` runs the helper first through the effect
++        interpreter, binding its result to a temporary, and then tests the
++        condition with the call replaced by that temporary. The temporary is
++        dropped from every resulting state."""
++        ast = self.ast
++        self.effect_temp += 1
++        name = f'__effect{self.effect_temp}'
++        result_kind = self.type_names(self.effect_function(call).decl.type.type)
++        if result_kind not in NUMERIC_KINDS:
++            raise Unsupported('effect call in a condition returns no scalar')
++        declaration = ast.Decl(name, [], [], [], [],
++                               ast.TypeDecl(name, [], None, ast.IdentifierType([result_kind])),
++                               call, None)
++        cond = node.cond
++        other = None
++        if cond is call:
++            rewritten = ast.ID(name)
++        elif isinstance(cond, ast.UnaryOp) and cond.expr is call and cond.op in ('!', '-', '+', '~'):
++            rewritten = ast.UnaryOp(cond.op, ast.ID(name))
++        elif isinstance(cond, ast.BinaryOp) and cond.left is call:
++            rewritten = ast.BinaryOp(cond.op, ast.ID(name), cond.right)
++            other = cond.right
++        elif isinstance(cond, ast.BinaryOp) and cond.right is call and cond.op not in ('&&', '||'):
++            # A short-circuit right operand runs only sometimes, so it is not
++            # hoisted; the helper's effects would otherwise happen unconditionally.
++            rewritten = ast.BinaryOp(cond.op, cond.left, ast.ID(name))
++            other = cond.left
++        else:
++            raise Unsupported('effect call nested too deeply in a condition')
++        if other is not None:
++            # The other operand is unsequenced with the call, so it may not
++            # touch anything the call can modify.
++            touched = {argument.expr.name if isinstance(argument, ast.UnaryOp) and argument.op == '&'
++                       and isinstance(argument.expr, ast.ID) else argument.name
++                       for argument in (call.args.exprs if call.args else [])
++                       if isinstance(argument, (ast.ID, ast.UnaryOp))}
++            pending = [other]
++            while pending:
++                part = pending.pop()
++                if isinstance(part, ast.ID) and part.name in touched:
++                    raise Unsupported('unsequenced read beside an effect call')
++                if isinstance(part, (ast.FuncCall, ast.Assignment)) or (
++                        isinstance(part, ast.UnaryOp) and part.op in ('++', '--', 'p++', 'p--')):
++                    raise Unsupported('several side effects in one condition')
++                pending.extend(child for _, child in part.children())
++        entry_states, _ = self.array_effect_declaration(declaration, env)
++        states, values = [], []
++        for entry in entry_states:
++            following, returned = self.statement(ast.If(rewritten, node.iftrue, node.iffalse), entry)
++            for state in following:
++                state.pop(name, None)
++            states.extend(following); values.extend(returned)
++        return states, values
++
+     def effect_function(self, call):
+         ast = self.ast
+         if not isinstance(call, ast.FuncCall) or not isinstance(call.name, ast.ID):
+@@ -1283,9 +1430,35 @@
+                                                        value.low, value.high)
+             for base, local_name in locals_for_base.items():
+                 bindings[local_name] = base
++        rebindable = set()
+         for parameter, argument in zip(parameters, arguments):
+             if shared_borrow:
+                 break
++            if (isinstance(parameter.type, ast.PtrDecl) and isinstance(parameter.type.type, ast.PtrDecl)
++                    and isinstance(argument, ast.UnaryOp) and argument.op == '&'
++                    and isinstance(argument.expr, ast.ID)):
++                held = env.get(argument.expr.name)
++                cell_kind = self.type_names(parameter.type.type.type)
++                if isinstance(held, Array) and held.heap:
++                    if held.kind != cell_kind:
++                        raise Unsupported('pointer cell changes the element type')
++                    mirrored = Array(held.cells, held.kind)
++                elif isinstance(held, PointerState) and held.status == 'null' and held.kind == cell_kind:
++                    mirrored = held
++                else:
++                    raise Unsupported('unsupported or aliased array parameter')
++                local_name = '__cell_' + argument.expr.name
++                if local_name in local or parameter.name in local or argument.expr.name in bindings.values():
++                    raise Unsupported('unsupported or aliased array parameter')
++                local[local_name] = mirrored
++                if argument.expr.name in self.readonly_arrays and not parameter.type.type.type.quals:
++                    raise Unsupported('discarded const effect parameter')
++                if parameter.type.type.type.quals:
++                    readonly.add(local_name)
++                local[parameter.name] = PointerCell(local_name, cell_kind, bool(parameter.type.type.quals))
++                bindings[local_name] = argument.expr.name
++                rebindable.add(local_name)
++                continue
+             if parameter.name in local or parameter.storage or parameter.funcspec:
+                 raise Unsupported('duplicate or decorated effect parameter')
+             if isinstance(parameter.type, ast.PtrDecl):
+@@ -1295,9 +1468,12 @@
+                           and isinstance(env.get(argument.expr.name), (Bounds, Uninit)))
+                 actual = argument.expr if scalar else argument
+                 storage = env.get(actual.name) if isinstance(actual, ast.ID) else None
+-                if scalar and storage.kind == 'int':
+-                    storage = Array((None if isinstance(storage, Uninit) else storage,))
+-                if (parameter.type.quals or kind != 'int' or not isinstance(argument, ast.ID)
++                # A scalar out-parameter borrows one cell of its declared kind;
++                # the kind is what keeps a size_t counter from being widened or
++                # narrowed through an int-typed pointer.
++                if scalar and storage.kind in NUMERIC_KINDS:
++                    storage = Array((None if isinstance(storage, Uninit) else storage,), storage.kind)
++                if (parameter.type.quals or kind not in NUMERIC_KINDS or not isinstance(argument, ast.ID)
+                         and not scalar or not isinstance(storage, Array)
+                         or storage.kind != kind or actual.name in bindings.values()):
+                     raise Unsupported('unsupported or aliased array parameter')
+@@ -1319,15 +1495,16 @@
+         if result_kind=='void' and not discard:
+             raise Unsupported('void helper used as value')
+         target_kind = self.scalar_type(node)
+-        saved = self.frames, self.return_effects, self.readonly_arrays
++        saved = self.frames, self.return_effects, self.readonly_arrays, self.cell_mirrors
+         self.frames, self.return_effects, self.readonly_arrays = [], [], readonly
++        self.cell_mirrors = rebindable
+         self.stack.append(name)
+         try:
+             states, returned = self.sequence(function.body.block_items or [], local)
+             effects = self.return_effects
+         finally:
+             self.stack.pop()
+-            self.frames, self.return_effects, self.readonly_arrays = saved
++            self.frames, self.return_effects, self.readonly_arrays, self.cell_mirrors = saved
+         if result_kind=='void':
+             if any(isinstance(v,Array) and v.heap for st in states for v in st.values()):
+                 raise Unsupported('allocated effect storage left live')
+@@ -1346,13 +1523,23 @@
+                     raise Unsupported('escaped effect storage')
+                 array = exit_state[parameter]
+                 original = env[caller]
++                if parameter in rebindable:
++                    # A pointer cell may hand back a different block, a null, or
++                    # the freed marker of the block it was given.
++                    if isinstance(array, Array):
++                        state[caller] = Array(array.cells, array.kind, True)
++                    elif isinstance(array, PointerState):
++                        state[caller] = array
++                    else:
++                        raise Unsupported('escaped effect storage')
++                    continue
+                 length = len(original.cells) if isinstance(original, Array) else 1
+                 if not isinstance(array, Array) or len(array.cells) != length:
+                     raise Unsupported('escaped effect storage')
+                 if caller in self.readonly_arrays and array != env[caller]:
+                     raise Unsupported('write through transitive const parameter')
+-                state[caller] = (Array(array.cells,array.kind,original.heap) if isinstance(original, Array)
+-                                 else array.cells[0] if array.cells[0] is not None else Uninit('int'))
++                state[caller] = (Array(array.cells,array.kind,original.heap,original.row) if isinstance(original, Array)
++                                 else array.cells[0] if array.cells[0] is not None else Uninit(array.kind))
+             output.append(state)
+         self.effect_reached.add(name)
+         return output, []
+@@ -1516,6 +1703,26 @@
+             env[node.expr.name] = self.value(value.kind, value.low + delta, value.high + delta, ub=True)
+             return [env], []
+         if isinstance(node, ast.Assignment):
++            if (node.op == '=' and isinstance(node.lvalue, ast.UnaryOp) and node.lvalue.op == '*'
++                    and isinstance(node.lvalue.expr, ast.ID)
++                    and isinstance(env.get(node.lvalue.expr.name), PointerCell)):
++                # Rebinding the caller's pointer: ownership of the right-hand
++                # block moves into the cell, so the local name it came from is
++                # retired and any later use of that name declines.
++                cell = env[node.lvalue.expr.name]
++                if cell.readonly:
++                    raise Unsupported('write through const pointer cell')
++                if not isinstance(node.rvalue, ast.ID):
++                    raise Unsupported('pointer cell assigned from a non-name')
++                incoming = env.get(node.rvalue.name)
++                if isinstance(incoming, Array) and incoming.heap and incoming.kind == cell.kind:
++                    env[cell.base] = Array(incoming.cells, incoming.kind)
++                    env[node.rvalue.name] = PointerState(cell.kind, 'freed')
++                elif isinstance(incoming, PointerState) and incoming.status == 'null':
++                    env[cell.base] = incoming
++                else:
++                    raise Unsupported('pointer cell assigned from unsupported storage')
++                return [env], []
+             if (node.op == '=' and isinstance(node.lvalue, ast.ArrayRef)
+                     and isinstance(node.lvalue.subscript, ast.UnaryOp)
+                     and node.lvalue.subscript.op in ('p++', 'p--')
+@@ -1568,6 +1775,9 @@
+                 self.return_effects.append((value, dict(env)))
+             return [], [value]
+         if isinstance(node, ast.If):
++            call = self.effect_call_in(node.cond)
++            if call is not None:
++                return self.if_with_effect(node, call, env)
+             condition = self.expr(node.cond, env)
+             states, values = [], []
+             if condition.low != 0 or condition.high != 0:
+--- replay_caps_parity.py
++++ replay_caps_parity.py
+@@ -6,7 +6,7 @@
+ import replay_complete as replay
+ 
+ BASE = replay.ROOT / '.logs/analyzer-complete-v11-ddaec69b'
+-OUT = replay.ROOT / '.logs/analyzer-phaseA-ca007c95'
++OUT = replay.ROOT / '.logs/analyzer-phaseB-670e0640'
+ 
+ 
+ def main():
+--- test_v6.py
++++ test_v6.py
+@@ -233,10 +233,15 @@
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+     # 259 -> 261: fixed-width aliases restore the stdint typedefs that
+     # preprocessing strips from active_source, and a root is now proved over any
+-    # complete declared domain rather than int and long alone. Both gains were
+-    # qualified by full-corpus parity with no proof lost; the guards below still
+-    # pin that no genuine defect becomes provable.
+-    assert len(complete) == 261
++    # complete declared domain rather than int and long alone.
++    # 261 -> 262: Phase B gives pointer-to-pointer out-parameters write-back and
++    # models realloc as an allocator preserving the initialized prefix, so
++    # 9b8194c4f1e2 f_75885 proves [-1, 46]: -1 on the malloc-null path and
++    # total % 47 otherwise. It is the same safe_push(int **buf, size_t *len,
++    # size_t *cap, int v) idiom as the four enumerated 800-corpus gains.
++    # Every gain was qualified by full-corpus parity with no proof lost; the
++    # guards below still pin that no genuine defect becomes provable.
++    assert len(complete) == 262
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+--- /dev/null	2026-09-15 18:17:35.281230817 -0400
++++ test_out_params.py
+@@ -0,0 +1,65 @@
++"""Twins for scalar out-parameters of any numeric kind (Phase B.1)."""
++import pytest
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name='f'):
++    fns = state.parsed_functions(code); proof = state.make_proof(fns)
++    with state._RecursionLimit():
++        return proof.call(name, state.full_domain_arguments(proof, name))
++
++
++def bounds(code, name='f'):
++    v = prove(code, name); return (v.low, v.high)
++
++
++def declines(code, name='f'):
++    with pytest.raises(state.Unsupported):
++        prove(code, name)
++
++
++def test_size_t_counter_incremented_through_the_pointer():
++    code = ('static int bump(size_t *len){ ++(*len); return 1; }'
++            ' int f(int s){ size_t len = 3; int k = bump(&len); return (int)len; }')
++    assert bounds(code) == (4, 4)
++
++
++def test_long_out_parameter_assigned_through_the_pointer():
++    code = ('static int setv(long *o){ *o = 42; return 0; }'
++            ' int f(int s){ long v = 0; int k = setv(&v); return (int)v; }')
++    assert bounds(code) == (42, 42)
++
++
++def test_unsigned_out_parameter_wraps_by_its_own_kind():
++    code = ('static int dec(unsigned *u){ *u = *u - 1u; return 0; }'
++            ' int f(int s){ unsigned u = 0u; int k = dec(&u); return (int)(u >> 31); }')
++    assert bounds(code) == (1, 1)
++
++
++def test_int_out_parameter_still_works():
++    code = ('static int setv(int *o){ *o = 7; return 0; }'
++            ' int f(int s){ int v = 0; int k = setv(&v); return v; }')
++    assert bounds(code) == (7, 7)
++
++
++def test_kind_mismatch_between_argument_and_parameter_declines():
++    # A size_t counter must not be narrowed through an int-typed pointer.
++    declines('static int bump(int *len){ ++(*len); return 1; }'
++             ' int f(int s){ size_t len = 3; int k = bump(&len); return (int)len; }')
++
++
++def test_const_out_parameter_refuses_a_write():
++    declines('static int bad(const size_t *len){ *len = 1; return 0; }'
++             ' int f(int s){ size_t len = 3; int k = bad(&len); return (int)len; }')
++
++
++def test_uninitialized_out_parameter_read_before_write_declines():
++    declines('static int rd(size_t *o){ return (int)*o; }'
++             ' int f(int s){ size_t v; int k = rd(&v); return k; }')
++
++
++def test_out_parameter_write_survives_the_call_on_every_path():
++    code = ('static int setv(size_t *o, int c){ if (c) *o = 5; else *o = 9; return 0; }'
++            ' int f(int s){ size_t v = 0; int k = setv(&v, s > 0); return (int)v; }')
++    assert bounds(code) == (5, 9)
+--- /dev/null	2026-09-15 18:17:35.281230817 -0400
++++ test_pointer_cells.py
+@@ -0,0 +1,189 @@
++"""Pointer cells, realloc and condition-position helpers: positives and refutations.
++
++A `T **` parameter bound to `&buffer` mirrors the caller's block; `*p` reads
++it, `(*p)[i]` indexes it and `*p = grown` rebinds it. `realloc` keeps the
++initialized prefix and retires the old block. A helper called inside an `if`
++condition runs through the effect interpreter before the test.
++"""
++import pytest
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name='f'):
++    functions = state.parsed_functions(code)
++    proof = state.make_proof(functions)
++    with state._RecursionLimit():
++        value = proof.call(name, state.full_domain_arguments(proof, name))
++    return value.low, value.high
++
++
++def declines(code, message, name='f'):
++    with pytest.raises(state.Unsupported, match=message):
++        prove(code, name)
++
++
++PUSH = ('static int push(int **buf, size_t *len, size_t *cap, int v) {'
++        ' if (*len == *cap) { size_t nc = (*cap == 0) ? 1 : *cap * 2;'
++        ' int *g = realloc(*buf, nc * sizeof(int)); if (g == 0) return 0;'
++        ' *buf = g; *cap = nc; } (*buf)[*len] = v; ++(*len); return 1; } ')
++GROW = ('static int grow(int **b) { int *n = realloc(*b, 3 * sizeof(int));'
++        ' if (n == 0) return 0; *b = n; return 1; } ')
++ONE = 'int *buf = malloc(sizeof(int)); if (buf == 0) return -1; buf[0] = 1; '
++
++
++# --- positives -------------------------------------------------------------
++
++def test_push_without_growth():
++    assert prove(PUSH + 'int f(int s) { size_t cap = 2; size_t len = 0;'
++                 ' int *buf = malloc(cap * sizeof(int)); if (buf == 0) return -1;'
++                 ' if (!push(&buf, &len, &cap, 7)) { free(buf); return -1; }'
++                 ' int t = buf[0]; free(buf); return t; }') == (-1, 7)
++
++
++def test_push_forcing_reallocation_keeps_prefix():
++    assert prove(PUSH + 'int f(int s) { size_t cap = 1; size_t len = 0;'
++                 ' int *buf = malloc(cap * sizeof(int)); if (buf == 0) return -1;'
++                 ' if (!push(&buf, &len, &cap, 5)) { free(buf); return -1; }'
++                 ' if (!push(&buf, &len, &cap, 6)) { free(buf); return -1; }'
++                 ' int t = buf[0] + buf[1]; free(buf); return t; }') == (-1, 11)
++
++
++def test_pushes_in_a_loop_double_capacity():
++    assert prove(PUSH + 'int f(int s) { size_t cap = 1; size_t len = 0;'
++                 ' int *buf = malloc(cap * sizeof(int)); if (buf == 0) return -1;'
++                 ' for (int i = 0; i < 5; ++i) { if (!push(&buf, &len, &cap, i)) { free(buf); return -1; } }'
++                 ' int t = buf[0] + buf[4]; free(buf); return t; }') == (-1, 4)
++
++
++def test_reallocation_null_path_keeps_the_old_block():
++    assert prove('static int g(int **b) { int *n = realloc(*b, 4 * sizeof(int));'
++                 ' if (n == 0) return (*b)[0]; *b = n; return 9; }'
++                 ' int f(int s) { ' + ONE + 'int k = g(&buf); free(buf); return k; }') == (-1, 9)
++
++
++def test_direct_shrink_keeps_prefix():
++    assert prove('int f(int s) { int *a = malloc(4 * sizeof(int)); if (a == 0) return -1;'
++                 ' a[0] = 3; a[1] = 4; int *b = realloc(a, sizeof(int));'
++                 ' if (b == 0) { free(a); return -1; } int t = b[0]; free(b); return t; }') == (-1, 3)
++
++
++def test_caller_reads_prefix_after_growth():
++    assert prove(GROW + 'int f(int s) { ' + ONE +
++                 'if (!grow(&buf)) { free(buf); return -1; } int t = buf[0]; free(buf); return t; }') == (-1, 1)
++
++
++def test_element_write_through_const_pointer_to_pointer():
++    assert prove('static int g(int *const *b) { (*b)[0] = 2; return 0; }'
++                 ' int f(int s) { ' + ONE + 'int k = g(&buf); int t = buf[0]; free(buf); return k + t; }') == (-1, 2)
++
++
++def test_helper_left_of_short_circuit():
++    assert prove(GROW + 'int f(int s) { ' + ONE +
++                 'if (grow(&buf) && s > 0) { int t = buf[0]; free(buf); return t; } free(buf); return 0; }') == (-1, 1)
++
++
++def test_helper_compared_with_a_constant():
++    assert prove(GROW + 'int f(int s) { ' + ONE +
++                 'if (grow(&buf) == 1) { int t = buf[0]; free(buf); return t; } free(buf); return 0; }') == (-1, 1)
++
++
++# --- refutations -------------------------------------------------------------
++
++def test_use_after_reallocation_declines():
++    declines('static int g(int **b) { int *n = realloc(*b, 4 * sizeof(int)); if (n == 0) return 0;'
++             ' int old = (*b)[0]; *b = n; return old; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf); free(buf); return k; }', 'aliased array')
++
++
++def test_stale_local_after_rebinding_declines():
++    declines('static int g(int **b) { int *n = realloc(*b, 4 * sizeof(int)); if (n == 0) return 0;'
++             ' *b = n; n[0] = 2; return 1; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf); free(buf); return k; }', 'aliased array')
++
++
++def test_read_past_initialized_prefix_declines():
++    declines('static int g(int **b) { int *n = realloc(*b, 4 * sizeof(int)); if (n == 0) return 0;'
++             ' *b = n; return (*b)[3]; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf); free(buf); return k; }', 'uninitialized')
++
++
++def test_caller_reads_indeterminate_tail_declines():
++    declines(GROW + 'int f(int s) { ' + ONE +
++             'if (!grow(&buf)) { free(buf); return -1; } int t = buf[2]; free(buf); return t; }', 'uninitialized')
++
++
++def test_double_free_after_reallocation_declines():
++    declines('int f(int s) { int *a = malloc(sizeof(int)); if (a == 0) return -1;'
++             ' int *b = realloc(a, 2 * sizeof(int)); if (b == 0) { free(a); return -1; }'
++             ' free(a); free(b); return 0; }', 'invalid free')
++
++
++def test_shrink_then_read_truncated_cell_declines():
++    declines('int f(int s) { int *a = malloc(4 * sizeof(int)); if (a == 0) return -1;'
++             ' a[0] = 3; a[1] = 4; int *b = realloc(a, sizeof(int));'
++             ' if (b == 0) { free(a); return -1; } int t = b[1]; free(b); return t; }', 'not proven in bounds')
++
++
++def test_leaked_old_block_on_null_path_declines():
++    declines('int f(int s) { int *a = malloc(sizeof(int)); if (a == 0) return -1;'
++             ' int *b = realloc(a, 2 * sizeof(int)); if (b == 0) return -1; free(b); return 0; }',
++             'without cleanup')
++
++
++def test_write_without_growth_out_of_bounds_declines():
++    declines('static int g(int **b, size_t n) { (*b)[n] = 1; return 0; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf, 1); free(buf); return k; }', 'not proven in bounds')
++
++
++def test_rebinding_through_const_cell_declines():
++    declines('static int g(int *const *b) { int *n = realloc(*b, 2 * sizeof(int)); if (n == 0) return 0;'
++             ' *b = n; return 1; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf); free(buf); return k; }', 'const pointer cell')
++
++
++def test_element_write_through_const_element_cell_declines():
++    declines('static int g(const int **b) { (*b)[0] = 1; return 0; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf); free(buf); return k; }', 'const array parameter')
++
++
++def test_free_through_cell_declines():
++    declines('static int g(int **b) { free(*b); return 0; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf); free(buf); return k; }', 'deallocation')
++
++
++def test_same_block_bound_twice_declines():
++    declines('static int g(int **b, int *c) { c[0] = 1; return 0; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf, buf); free(buf); return k; }', 'aliased array parameter')
++
++
++def test_helper_right_of_short_circuit_declines():
++    declines(GROW + 'int f(int s) { ' + ONE +
++             'if (s > 0 && grow(&buf)) { free(buf); return 1; } free(buf); return 0; }', 'nested too deeply')
++
++
++def test_unsequenced_read_beside_helper_declines():
++    declines('static int h(int **b, size_t *n) { *n = *n + 1; return 1; }'
++             ' int f(int s) { ' + ONE + 'size_t n = 0;'
++             ' if (h(&buf, &n) == n) { free(buf); return 1; } free(buf); return 0; }', 'unsequenced')
++
++
++def test_two_helpers_in_one_condition_decline():
++    declines(GROW + 'int f(int s) { ' + ONE +
++             'if (grow(&buf) + grow(&buf)) { free(buf); return 1; } free(buf); return 0; }', 'several effect calls')
++
++
++def test_helper_calling_unknown_function_declines():
++    declines('int q(int); static int g(int **b) { (*b)[0] = q(1); return 0; }'
++             ' int f(int s) { ' + ONE + 'int k = g(&buf); free(buf); return k; }', 'prototypes')
++
++
++def test_reallocation_of_a_local_array_declines():
++    declines('int f(int s) { int a[2] = {1, 2}; int *b = realloc(a, 4 * sizeof(int));'
++             ' if (b == 0) return -1; free(b); return 0; }', 'not a whole heap block')
++
++
++def test_reallocation_of_an_offset_pointer_declines():
++    declines('int f(int s) { int *a = malloc(2 * sizeof(int)); if (a == 0) return -1;'
++             ' int *b = realloc(a + 1, 4 * sizeof(int)); if (b == 0) { free(a); return -1; } free(b); return 0; }',
++             'realloc')

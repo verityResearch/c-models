@@ -1,0 +1,29 @@
+--- forced_edge_graph.py
++++ forced_edge_graph.py
+@@ -291,7 +291,25 @@
+         if isinstance(node,a.Decl) and isinstance(node.type,a.PtrDecl):
+             if node.name in env:raise s.Unsupported('shadowed graph declaration')
+             kind=self.scalar_type(node)
+-            if not kind.startswith('ptr:record:'):raise s.Unsupported('unsupported graph pointer kind')
++            if not kind.startswith('ptr:record:'):
++                # A scalar allocation is not part of the record graph. Reuse the
++                # qualified scalar allocator rather than modelling it here: the
++                # graph heap is untouched and the result is an ordinary bounded
++                # array, exactly as in a proof with no record pointers at all.
++                if (kind.startswith('ptr:') and isinstance(node.init,a.FuncCall)
++                        and isinstance(node.init.name,a.ID) and node.init.name.name=='malloc'):
++                    delegate=s.StateProof(self.functions,self.exact)
++                    delegate.work=self.work
++                    delegate.summary_attempts=self.summary_attempts
++                    delegate.stack=list(self.stack)
++                    delegate.readonly_arrays=set(self.readonly_arrays)
++                    delegate.record_definitions=self.record_definitions
++                    try:
++                        return delegate.heap_declaration(node,env)
++                    finally:
++                        self.work=delegate.work
++                        self.summary_attempts=delegate.summary_attempts
++                raise s.Unsupported('unsupported graph pointer kind')
+             if isinstance(node.init,a.FuncCall) and isinstance(node.init.name,a.ID) and node.init.name.name=='malloc':
+                 if 'malloc' in env or 'malloc' in self.functions or node.init.args is None or len(node.init.args.exprs)!=1:
+                     raise s.Unsupported('unsupported graph allocator')

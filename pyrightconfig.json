@@ -1,0 +1,59 @@
+{
+  "include": [
+    "gem_pipeline",
+    "scripts/serve_strict_c_model.py",
+    "scripts/judge_development_screen.py",
+    "scripts/judge_output_contract_precheck.py",
+    "scripts/trusted_ci_family_impact.py",
+    "scripts/trusted_ci_accepted_base.py",
+    "scripts/trusted_ci_shards.py",
+    "scripts/trusted_ci_execution.py",
+    "scripts/trusted_ci_half.py",
+    "scripts/trusted_ci_bundle.py",
+    "scripts/trusted_ci_actions.py",
+    "scripts/conftest.py",
+    "scripts/run_holdout_v2_semantic_adversarial_pilot.py",
+    "scripts/run_holdout_v2_thought_pilot.py",
+    "scripts/audits/validate_axis_b_chain.py",
+    "scripts/audits/forward_edge_g6i10l_rip_frontier_provenance.py",
+    "scripts/audits/forward_edge_g6i10m_nonzero_addend_rip_slot_plan.py",
+    "scripts/audits/forward_edge_g6i10n_nonzero_addend_terminal.py",
+    "scripts/audits/forward_edge_g6i10p_glob_dat_terminal.py",
+    "scripts/audits/forward_edge_g6i10q_startup_singleton.py",
+    "scripts/audits/forward_edge_g6i10r_lazy_jump_slot.py"
+  ],
+  "exclude": [
+    "**/.venv",
+    "**/__pycache__",
+    "**/.pytest_cache",
+    "gem_pipeline/tests"
+  ],
+  "pythonVersion": "3.12",
+  "typeCheckingMode": "basic",
+  "executionEnvironments": [
+    {
+      "root": "scripts/audits",
+      "extraPaths": [
+        ".",
+        "gem_pipeline",
+        "strict_c_pipeline",
+        "scripts"
+      ]
+    },
+    {
+      "root": "scripts",
+      "extraPaths": [
+        "gem_pipeline",
+        ".",
+        "strict_c_pipeline"
+      ]
+    },
+    {
+      "root": "gem_pipeline",
+      "extraPaths": [
+        "strict_c_pipeline",
+        "scripts"
+      ]
+    }
+  ]
+}

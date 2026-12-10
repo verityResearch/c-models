@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+# agpg - non-interactive GPG for agents: create a key, then sign/verify/encrypt/decrypt.
+# Run `agpg help` for usage. Never prompts; every failure is a message on stderr plus a nonzero exit.
+set -euo pipefail
+
+# Exit codes: 0 ok, 1 verification/operation failed, 2 usage, 3 gpg missing,
+#             4 no key available, 5 key already exists / refused
+die() { local code="$1"; shift; printf 'agpg: %s\n' "$*" >&2; exit "$code"; }
+
+command -v gpg >/dev/null 2>&1 || die 3 "gpg is not installed"
+
+# Keys live in $GNUPGHOME if set, else ~/.gnupg. Set GNUPGHOME to keep agent keys isolated.
+STATE_DIR="${GNUPGHOME:-$HOME/.gnupg}"
+DEFAULT_FILE="$STATE_DIR/agpg-default"
+GPG=(gpg --batch --yes --quiet --no-tty)
+
+# Resolve the active key: --key flag / AGPG_KEY, then the recorded default, then the only secret key.
+KEY="${AGPG_KEY:-}"
+
+resolve_key() {
+  if [[ -z "$KEY" && -f "$DEFAULT_FILE" ]]; then KEY="$(<"$DEFAULT_FILE")"; fi
+  if [[ -z "$KEY" ]]; then
+    local fprs
+    fprs="$(gpg --list-secret-keys --with-colons 2>/dev/null | awk -F: '$1=="fpr"&&!s{print $10;s=1} $1=="sec"{s=0}')"
+    [[ "$(grep -c . <<<"$fprs")" -eq 1 ]] && KEY="$fprs"
+  fi
+  [[ -n "$KEY" ]] || die 4 "no key selected. Run 'agpg init' or set AGPG_KEY / --key <fingerprint>"
+  gpg --list-secret-keys "$KEY" >/dev/null 2>&1 || die 4 "secret key not found: $KEY"
+}
+
+need_file() { [[ -f "${1:-}" ]] || die 2 "file not found: ${1:-<missing>}"; }
+
+cmd_init() {
+  local name="agent" email="agent@localhost" expire="never" force=0
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --name) name="$2"; shift 2 ;;
+      --email) email="$2"; shift 2 ;;
+      --expire) expire="$2"; shift 2 ;;
+      --force) force=1; shift ;;
+      *) die 2 "init: unknown option $1" ;;
+    esac
+  done
+  local uid="$name <$email>"
+  if [[ $force -eq 0 ]] && gpg --list-secret-keys "$email" >/dev/null 2>&1; then
+    local existing
+    existing="$(gpg --list-secret-keys --with-colons "$email" | awk -F: '$1=="fpr"{print $10; exit}')"
+    printf '%s\n' "$existing" > "$DEFAULT_FILE"
+    printf 'agpg: key for %s already exists, reusing (use --force to create another)\n' "$email" >&2
+    printf '%s\n' "$existing"
+    return 0
+  fi
+  mkdir -p "$STATE_DIR"; chmod 700 "$STATE_DIR"
+  # Passphrase-less ed25519 (sign+certify) primary plus cv25519 encryption subkey.
+  "${GPG[@]}" --passphrase '' --pinentry-mode loopback \
+    --quick-generate-key "$uid" ed25519 sign,cert "$expire"
+  local fpr
+  # Newest matching primary key (creation time is field 6 of the sec record), so --force picks the new one.
+  fpr="$(gpg --list-secret-keys --with-colons "$email" | awk -F: '$1=="sec"{t=$6; nxt=1; next} nxt&&$1=="fpr"{if(t>=best){best=t; f=$10} nxt=0} END{print f}')"
+  "${GPG[@]}" --passphrase '' --pinentry-mode loopback --quick-add-key "$fpr" cv25519 encr "$expire"
+  printf '%s\n' "$fpr" > "$DEFAULT_FILE"
+  printf '%s\n' "$fpr"
+}
+
+cmd_status() {
+  resolve_key
+  gpg --list-secret-keys --keyid-format LONG "$KEY"
+}
+
+cmd_export() {  # agpg export [--secret] -> armored key on stdout
+  if [[ "${1:-}" == "--secret" ]]; then resolve_key; gpg --armor --export-secret-keys "$KEY"
+  else resolve_key; gpg --armor --export "$KEY"; fi
+}
+
+cmd_import() {
+  need_file "${1:-}"
+  "${GPG[@]}" --import "$1"
+}
+
+cmd_sample_sign() {
+  command -v python3 >/dev/null 2>&1 || die 3 "python3 is required for sample signing"
+  local helper
+  helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/sample_records.py"
+  exec python3 "$helper" sign "$@"
+}
+
+cmd_sample_verify() {
+  command -v python3 >/dev/null 2>&1 || die 3 "python3 is required for sample verification"
+  local helper
+  helper="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/sample_records.py"
+  exec python3 "$helper" verify "$@"
+}
+
+cmd_sign() {
+  [[ $# -ge 1 ]] || die 2 "sign: need at least one file"
+  resolve_key
+  local f
+  for f in "$@"; do
+    need_file "$f"
+    "${GPG[@]}" --pinentry-mode loopback --passphrase '' --local-user "$KEY" --armor --detach-sign --output "$f.asc" "$f"
+    sha256sum "$f" > "$f.sha256" 2>/dev/null || shasum -a 256 "$f" > "$f.sha256"
+    printf 'signed %s -> %s.asc, %s.sha256\n' "$f" "$f" "$f"
+  done
+}
+
+cmd_verify() {
+  [[ $# -ge 1 ]] || die 2 "verify: need at least one file"
+  local f failed=0
+  for f in "$@"; do
+    need_file "$f"
+    if [[ ! -f "$f.asc" ]]; then printf 'agpg: missing signature %s.asc\n' "$f" >&2; failed=1; continue; fi
+    if ! gpg --batch --no-tty --verify "$f.asc" "$f" >/dev/null 2>&1; then
+      printf 'agpg: BAD signature: %s\n' "$f" >&2; failed=1; continue
+    fi
+    if [[ -f "$f.sha256" ]]; then
+      (sha256sum -c "$f.sha256" >/dev/null 2>&1 || shasum -a 256 -c "$f.sha256" >/dev/null 2>&1) \
+        || { printf 'agpg: sha256 mismatch: %s\n' "$f" >&2; failed=1; continue; }
+    fi
+    printf 'ok %s\n' "$f"
+  done
+  exit "$failed"
+}
+
+cmd_encrypt() {  # agpg encrypt [--to <recipient>] <in> [out]   (out defaults to <in>.gpg)
+  local to=""
+  if [[ "${1:-}" == "--to" ]]; then to="$2"; shift 2; fi
+  local in="${1:-}" out="${2:-}"
+  need_file "$in"; out="${out:-$in.gpg}"
+  if [[ -z "$to" ]]; then resolve_key; to="$KEY"; fi   # default: encrypt to self
+  "${GPG[@]}" --trust-model always --output "$out" --encrypt --recipient "$to" "$in"
+  printf '%s\n' "$out"
+}
+
+cmd_decrypt() {  # agpg decrypt <in> [out]   (out defaults to <in> minus .gpg, else <in>.dec)
+  local in="${1:-}" out="${2:-}"
+  need_file "$in"
+  [[ -n "$out" ]] || { [[ "$in" == *.gpg ]] && out="${in%.gpg}" || out="$in.dec"; }
+  [[ -e "$out" && "$out" == "$in" ]] && die 5 "refusing to overwrite input"
+  "${GPG[@]}" --pinentry-mode loopback --passphrase '' --output "$out" --decrypt "$in"
+  printf '%s\n' "$out"
+}
+
+usage() {
+  cat <<'USAGE'
+agpg - non-interactive GPG for agents
+
+  agpg init [--name N] [--email E] [--expire never|2y] [--force]
+        Create an ed25519 signing key + cv25519 encryption subkey, no passphrase.
+        Idempotent: reuses an existing key for that email. Prints the fingerprint.
+  agpg status                     Show the active key
+  agpg sign <file>...             Write <file>.asc (detached) and <file>.sha256
+  agpg verify <file>...           Check .asc and .sha256; exit 1 on any failure
+  agpg sample-sign <sample> <signed-sample.asc> [options]
+                                  Create one self-contained OpenPGP signed asset
+  agpg sample-verify <signed-sample.asc> [options]
+                                  Verify GPG signature, KMS approval and lifecycle
+  agpg encrypt [--to R] <in> [out]  Encrypt (default: to own key; out = <in>.gpg)
+  agpg decrypt <in> [out]         Decrypt
+  agpg export [--secret]          Armored public (or secret) key to stdout
+  agpg import <file>              Import a key
+
+Global: --key <fingerprint> or AGPG_KEY selects the key; GNUPGHOME isolates the keyring.
+Key choice order: --key/AGPG_KEY, key made by 'agpg init', the only secret key.
+Exit codes: 0 ok, 1 failed, 2 usage, 3 no gpg, 4 no key, 5 refused.
+USAGE
+}
+
+if [[ "${1:-}" == "--key" ]]; then KEY="${2:?--key needs a fingerprint}"; shift 2; fi
+cmd="${1:-help}"; [[ $# -gt 0 ]] && shift
+case "$cmd" in
+  init) cmd_init "$@" ;;
+  status) cmd_status "$@" ;;
+  sign) cmd_sign "$@" ;;
+  verify) cmd_verify "$@" ;;
+  sample-sign) cmd_sample_sign "$@" ;;
+  sample-verify) cmd_sample_verify "$@" ;;
+  encrypt) cmd_encrypt "$@" ;;
+  decrypt) cmd_decrypt "$@" ;;
+  export) cmd_export "$@" ;;
+  import) cmd_import "$@" ;;
+  help|-h|--help) usage ;;
+  *) usage >&2; exit 2 ;;
+esac

@@ -1,0 +1,260 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -41,6 +41,7 @@
+ @dataclass(frozen=True)
+ class Array:
+     cells: tuple
++    kind: str = 'int'
+ 
+ 
+ @dataclass(frozen=True)
+@@ -176,6 +177,9 @@
+         if isinstance(node, ast.ID):
+             return self.read(node.name, env)
+         if isinstance(node, ast.Constant):
++            if node.type == 'char' and re.fullmatch("'[0-9]'", node.value):
++                value = ord(node.value[1])
++                return self.value('int', value, value)
+             match = re.fullmatch(r'(0|[1-9][0-9]*)([lL]?)', node.value)
+             if node.type not in ('int', 'long int', 'long') or match is None:
+                 raise Unsupported('unsupported literal')
+@@ -212,6 +216,12 @@
+                 raise Unsupported('indirect or shadowed callee')
+             arguments = () if node.args is None else tuple(ev(arg) for arg in node.args.exprs)
+             return self.call(node.name.name, arguments)
++        if isinstance(node, ast.UnaryOp) and node.op == 'sizeof':
++            if isinstance(node.expr, ast.ID):
++                array = env.get(node.expr.name)
++                if isinstance(array, Array) and array.kind == 'char':
++                    return self.value('size_t', len(array.cells), len(array.cells))
++            raise Unsupported('unsupported sizeof operand')
+         if isinstance(node, ast.UnaryOp) and node.op in ('+', '-', '!'):
+             value = ev(node.expr)
+             if value.kind not in INTEGER_KINDS:
+@@ -398,8 +408,9 @@
+                 or not isinstance(node.type.dim, ast.Constant)
+                 or not isinstance(node.type.type, ast.TypeDecl) or node.type.type.quals
+                 or not isinstance(node.type.type.type, ast.IdentifierType)
+-                or node.type.type.type.names != ['int']):
++                or node.type.type.type.names not in (['int'], ['char'])):
+             raise Unsupported('unsupported array declaration')
++        kind = node.type.type.type.names[0]
+         extent = self.expr(node.type.dim, env)
+         if extent.low != extent.high or not 1 <= extent.low <= MAX_ARRAY:
+             raise Unsupported('array capacity or nonconstant extent')
+@@ -410,8 +421,66 @@
+             cells = [bounded('int', 0, 0)] * len(cells)
+             for index, item in enumerate(node.init.exprs):
+                 value = self.expr(item, env)
++                if kind == 'char' and not -128 <= value.low <= value.high <= 127:
++                    raise Unsupported('char conversion outside portable range')
+                 cells[index] = self.value('int', value.low, value.high)
+-        env[node.name] = Array(tuple(cells))
++        env[node.name] = Array(tuple(cells), kind)
++
++    def format_declaration(self, node, env):
++        """Bounded C11 snprintf %d summary on a local char array.
++
++        Separate states preserve length/initialization correlation. Failure
++        retains unknown bytes, never a fabricated successfully written string.
++        Library identity and the ASCII execution set require native qualification.
++        """
++        ast = self.ast
++        call = node.init
++        if (self.exact or 'snprintf' in self.functions or 'snprintf' in env
++                or self.scalar_type(node) != 'int' or call.args is None
++                or len(call.args.exprs) != 4):
++            raise Unsupported('unsupported format call')
++        target, capacity, fmt, operand = call.args.exprs
++        if (not isinstance(target, ast.ID) or not isinstance(env.get(target.name), Array)
++                or env[target.name].kind != 'char' or not isinstance(fmt, ast.Constant)
++                or fmt.type != 'string' or fmt.value != '"%d"'):
++            raise Unsupported('unsupported format contract')
++        array = env[target.name]
++        size = self.expr(capacity, env)
++        value = self.expr(operand, env)
++        if (size.low != size.high or not 0 <= size.low <= len(array.cells)
++                or value.kind != 'int'):
++            raise Unsupported('unproven format capacity or argument type')
++        states = []
++        # Partition by sign and decimal digit count, not by sampled values.
++        for negative in (False, True):
++            for digits in range(1, 11):
++                minimum = 0 if digits == 1 else 10 ** (digits - 1)
++                maximum = 10 ** digits - 1
++                low, high = (-maximum, -max(1, minimum)) if negative else (minimum, maximum)
++                low, high = max(low, value.low), min(high, value.high)
++                if low > high:
++                    continue
++                self.tick()
++                count = digits + int(negative)
++                state = dict(env)
++                cells = list(array.cells)
++                written = min(count, max(0, size.low - 1))
++                for index in range(written):
++                    cells[index] = (bounded('int', 45, 45) if negative and index == 0
++                                    else bounded('int', 48, 57))
++                if size.low:
++                    cells[written] = bounded('int', 0, 0)
++                state[target.name] = Array(tuple(cells), 'char')
++                state[node.name] = bounded('int', count, count)
++                states.append(state)
++        failed = dict(env)
++        failed[target.name] = Array(tuple(None if i < size.low else cell
++                                         for i, cell in enumerate(array.cells)), 'char')
++        failed[node.name] = bounded('int', LIMITS['int'][0], -1)
++        states.append(failed)
++        if len(states) > MAX_STATES:
++            raise Unsupported('format path capacity')
++        return states, []
+ 
+     def assign(self, lvalue, value, env):
+         ast = self.ast
+@@ -422,6 +491,9 @@
+             env[lvalue.name] = self.value(kind, value.low, value.high)
+         elif isinstance(lvalue, ast.ArrayRef):
+             cells, low, high = self.array_access(lvalue, env)
++            kind = env[lvalue.name.name].kind
++            if kind == 'char' and not -128 <= value.low <= value.high <= 127:
++                raise Unsupported('char conversion outside portable range')
+             value = self.value('int', value.low, value.high)
+             cells = list(cells)
+             for index in range(low, high + 1):
+@@ -429,7 +501,7 @@
+                 # cannot overwrite all possible old cells with one value.
+                 if low == high: cells[index] = value
+                 elif cells[index] is not None: cells[index] = self.joined([cells[index], value])
+-            env[lvalue.name.name] = Array(tuple(cells))
++            env[lvalue.name.name] = Array(tuple(cells), kind)
+         else:
+             raise Unsupported('nonlocal or indirect assignment')
+ 
+@@ -443,6 +515,9 @@
+         if isinstance(node, ast.Decl):
+             if node.name in env:
+                 raise Unsupported('shadowed declaration')
++            if (isinstance(node.init, ast.FuncCall) and isinstance(node.init.name, ast.ID)
++                    and node.init.name.name == 'snprintf'):
++                return self.format_declaration(node, env)
+             if isinstance(node.type, ast.ArrayDecl):
+                 self.declare_array(node, env)
+             else:
+@@ -566,9 +641,10 @@
+             elif all(isinstance(v, (Bounds, Uninit)) for v in values) and len({v.kind for v in values}) == 1:
+                 # Assigned on some paths only: still indeterminate afterwards.
+                 merged[name] = Uninit(values[0].kind)
+-            elif all(isinstance(v, Array) for v in values) and len({len(v.cells) for v in values}) == 1:
++            elif (all(isinstance(v, Array) for v in values)
++                  and len({(v.kind, len(v.cells)) for v in values}) == 1):
+                 merged[name] = Array(tuple(None if any(x is None for x in cells) else self.joined(cells)
+-                                          for cells in zip(*(v.cells for v in values))))
++                                          for cells in zip(*(v.cells for v in values))), values[0].kind)
+             else:
+                 raise Unsupported('incompatible storage join')
+         return merged
+--- test_v6.py
++++ test_v6.py
+@@ -74,8 +74,8 @@
+         assert prove(code.replace(update, f'lo_{suffix} = lo_{suffix}'), name) is None
+ 
+ 
+-def test_heap_char_buffer_and_pointer_rows_remain_unsupported():
+-    for prefix, name in (('02cfae08ee53', 'f_22316'), ('4369d3d54566', 'f_10000001600'),
++def test_heap_and_pointer_rows_remain_unsupported():
++    for prefix, name in (('4369d3d54566', 'f_10000001600'),
+                          ('5b537015eb8f', 'f_5722'), ('53110f849158', 'f')):
+         assert prove(evidence(prefix), name) is None
+ 
+@@ -232,7 +232,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 231
++    assert len(complete) == 239
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+--- /dev/null
++++ test_format_summary.py
+@@ -0,0 +1,81 @@
++import pytest
++from test_state_proof import prove
++from test_v6 import evidence
++from src.verification import forced_edge_state as state
++
++@pytest.mark.parametrize('low,high', [(0,999),(-999,-1),(-22,22)])
++@pytest.mark.parametrize('size', [0,1,2,8])
++def test_all_decimal_strings_covered_by_abstract_writes(low,high,size):
++    code = f'int f(int v) {{ char b[8]; int n=snprintf(b,{size},"%d",v); return n; }}'
++    functions = state.parsed_functions(code)
++    proof = state.StateProof(functions)
++    env = {'v':state.bounded('int',low,high)}
++    body = functions['f'].body.block_items
++    proof.statement(body[0],env)
++    paths,_ = proof.statement(body[1],env)
++    for value in range(low,high+1):
++        text = str(value)
++        expected = [ord(c) for c in text[:max(0,size-1)]] + ([0] if size else [])
++        matching = [p for p in paths if p['n'].low == p['n'].high == len(text)]
++        assert matching
++        assert any(all(cell is not None and cell.low <= char <= cell.high
++                       for cell,char in zip(p['b'].cells,expected)) for p in matching)
++        for p in matching:
++            assert all(cell is None for cell in p['b'].cells[len(expected):])
++
++def test_sizeof_does_not_evaluate_or_infer_unsupported_types():
++    assert prove('int f(int x) { int a[3]; return (int)sizeof a; }','f') is None
++
++def test_negative_decimal_values_preserve_minus_character():
++    code = 'int f(int x) { char b[8]; int n=snprintf(b,sizeof b,"%d",-123); if(n<0) return 0; return b[0]; }'
++    assert prove(code,'f')['return_bounds'] == [0,45]
++
++def test_format_budget_exhaustion_remains_unknown():
++    from unittest.mock import patch
++    with patch.object(state,'MAX_STATES',1):
++        assert prove(SAFE,'f') is None
++
++SAFE = '''int f(int x) { int v=((x%993)+993)%993; char buf[8];
++int n=snprintf(buf,sizeof buf,"%d",v); int sum=0;
++for(int i=0;i<n;++i) sum += buf[i]-'0'; return sum; }'''
++
++def test_format_length_and_initialization_correlate():
++    result = prove(SAFE, 'f')
++    assert result and result['return_bounds'] == [0,27]
++
++@pytest.mark.parametrize('old,new', [
++    ('char buf[8]', 'char buf[2]'),
++    ('sizeof buf', '9'),
++    ('i<n', 'i<8'),
++    ('"%d"', '"%s"'),
++    ('"%d",v', '"%d",(long)v'),
++    ('return sum', 'return buf[7]'),
++])
++def test_format_unsafe_or_unknown_twins_fail_closed(old,new):
++    assert old in SAFE
++    assert prove(SAFE.replace(old,new), 'f') is None
++
++def test_encoding_failure_is_not_success():
++    assert prove(SAFE.replace('return sum', 'if(n<0) return buf[0]; return sum'), 'f') is None
++
++def test_truncation_guard_allows_safe_prefix_reads():
++    code = SAFE.replace('char buf[8]', 'char buf[2]').replace('i<n', 'i<n && i<1')
++    assert prove(code, 'f') is not None
++
++def test_zero_capacity_does_not_initialize_storage():
++    assert prove(SAFE.replace('sizeof buf','0'), 'f') is None
++
++def test_shadowed_library_name_cannot_use_summary():
++    assert prove('int snprintf(int x) { return x; }\n'+SAFE,'f') is None
++
++def test_char_assignment_preserves_object_extent_and_type():
++    assert prove("int f(int x) { char a[2]={0}; a[0]='3'; return a[0]-'0'; }", 'f')['return_bounds'] == [3,3]
++    assert prove('int f(int x) { char a[2]={0}; a[0]=x; return a[0]; }','f') is None
++
++@pytest.mark.parametrize('prefix,name', [
++('02cfae08ee53','f_22316'),('0e54abfd9192','f_151000001607'),
++('4d4621b747ca','f_203039'),('90fb3b1fa829','f_78077'),
++('9e0423bc0de49','f_193209'),('eac3e26d8cd1','f_1523'),
++('ed590e444cc9','f_151000001613'),('f434c878d037','f_40229')])
++def test_recorded_buffer_rows(prefix,name):
++    assert prove(evidence(prefix),name) is not None

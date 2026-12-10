@@ -1,0 +1,19 @@
+aiohttp
+python-dotenv
+# Streaming JSON reader for very large verified corpora (scripts/verified_dataset_io +
+# converter fallback stream array items instead of json.load-ing the whole file; use_float
+# needs >=3.0). Optional at runtime: absence falls back to in-RAM json.load with a warning.
+ijson>=3.2
+# Student generation reuses the gem_pipeline model + tokenizer
+torch>=2.6.0
+tokenizers>=0.20
+# Verification oracle needs gcc (>=10 for -fanalyzer) on PATH; ASan/UBSan at runtime
+pytest>=8.0
+sentence-transformers
+# Optional: only the Gemini teacher path (model_name containing "gemini") needs this; teacher.py
+# lazy-imports it behind a guard and raises "google-genai is not installed" if absent (pylon's find).
+google-genai
+# Exact pin: the strict-C state-proof analyzer (src/verification/forced_edge_state.py and
+# siblings) was qualified on this parser; 3.x changes parse-error text and produced 11
+# spurious parity differences. Imported lazily; absence fails closed as infrastructure_error.
+pycparser==2.23

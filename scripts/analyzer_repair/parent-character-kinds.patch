@@ -1,0 +1,256 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -78,7 +78,16 @@
+ # Allocator name to its argument count. calloc(n, size) states the element
+ # count separately; malloc(size) states only the byte total.
+ ALLOCATORS = {'malloc': 1, 'calloc': 2}
+-SCALAR_BYTES = {'char':1,'int':4,'unsigned int':4,'long':8,'unsigned long':8,
++# Plain char signedness is implementation-defined. The pinned GCC x86-64 Linux
++# oracle makes it signed; a model where that does not hold must refuse the proof
++# rather than assume it, exactly as the LP64 guard refuses a different int model.
++PLAIN_CHAR_SIGNED = True
++CHAR_LIMITS = {'char': (-128, 127), 'signed char': (-128, 127),
++               'unsigned char': (0, 255)}
++CHAR_KINDS = tuple(CHAR_LIMITS)
++# Conversion into these wraps by definition; the signed kinds decline instead.
++WRAPPING_LIMITS = {**UNSIGNED_LIMITS, 'unsigned char': (0, 255)}
++SCALAR_BYTES = {'signed char':1,'unsigned char':1,'char':1,'int':4,'unsigned int':4,'long':8,'unsigned long':8,
+                 'unsigned long long':8,'size_t':8}
+ 
+ 
+@@ -97,7 +106,7 @@
+ 
+ def bounded(kind, low, high, *, ub=False):
+     # Integer widths are LP64. Storage and work caps are separate constraints.
+-    limits = UNSIGNED_LIMITS.get(kind,LIMITS.get(kind))
++    limits = UNSIGNED_LIMITS.get(kind,CHAR_LIMITS.get(kind,LIMITS.get(kind)))
+     if limits is None or low > high:
+         raise Unsupported('intermediate or conversion outside proven type')
+     if not limits[0] <= low <= high <= limits[1]:
+@@ -284,9 +293,9 @@
+             raise Unsupported('work capacity')
+ 
+     def value(self, kind, low, high, *, ub=False):
+-        if kind in UNSIGNED_LIMITS:
++        if kind in WRAPPING_LIMITS:
+             if low>high:raise Unsupported('inverted unsigned interval')
+-            modulus=UNSIGNED_LIMITS[kind][1]+1
++            modulus=WRAPPING_LIMITS[kind][1]+1
+             if low//modulus==high//modulus:
+                 low,high=low%modulus,high%modulus
+             else:
+@@ -344,6 +353,14 @@
+             return 'unsigned int'
+         if names in (['unsigned','long','long'],['unsigned','long','long','int']):
+             return 'unsigned long long'
++        if names == ['char']:
++            if not PLAIN_CHAR_SIGNED:
++                raise Unsupported('plain char signedness not proven on this model')
++            return 'char'
++        if names == ['signed','char']:
++            return 'signed char'
++        if names == ['unsigned','char']:
++            return 'unsigned char'
+         raise Unsupported('unsupported scalar type')
+ 
+     def scalar_type(self, declaration):
+@@ -359,6 +376,8 @@
+         value = env.get(name)
+         if not isinstance(value, (Bounds,Record)):
+             raise Unsupported('uninitialized or non-scalar read')
++        if isinstance(value, Bounds) and value.kind in CHAR_KINDS:
++            return bounded('int', value.low, value.high)
+         return value
+ 
+     def new_record(self, kind):
+@@ -455,7 +474,7 @@
+         # An element width is what turns a byte count into a cell count. Only
+         # scalar kinds this model already carries have one.
+         width = SCALAR_BYTES.get(kind)
+-        if width is None or kind not in (*INTEGER_KINDS, *UNSIGNED_LIMITS):
++        if width is None or kind not in (*INTEGER_KINDS, *UNSIGNED_LIMITS, *CHAR_KINDS):
+             raise Unsupported('unsupported allocated element type')
+         requested = [self.expr(argument, typing) for argument in call.args.exprs]
+         if any(value.low != value.high for value in requested):
+@@ -486,7 +505,8 @@
+             return 'int' if node.type=='char' else integer_literal(node.value).kind
+         if isinstance(node,a.ID):
+             value=env.get(node.name,getattr(self.functions,'constants',{}).get(node.name))
+-            if value is not None:return value.kind
++            if value is not None:
++                return 'int' if value.kind in CHAR_KINDS else value.kind
+         if isinstance(node,a.Cast):return self.type_names(node.to_type.type)
+         if isinstance(node,a.FuncCall) and isinstance(node.name,a.ID) and node.name.name in self.functions and node.name.name not in env:
+             return self.type_names(self.functions[node.name.name].decl.type.type)
+@@ -555,12 +575,16 @@
+             return self.expr(ast.ArrayRef(node.expr, ast.Constant('int','0')), env, depth + 1)
+         if isinstance(node, ast.Cast):
+             kind = self.type_names(node.to_type.type)
+-            if kind not in (*INTEGER_KINDS, 'size_t', *UNSIGNED_LIMITS):
++            if kind not in (*INTEGER_KINDS, 'size_t', *UNSIGNED_LIMITS, *CHAR_KINDS):
+                 raise Unsupported('unsupported cast')
+             value = ev(node.expr)
+             # Narrowing outside the target is implementation-defined, not
+             # proven; it declines rather than wrapping.
+-            return self.value(kind, value.low, value.high)
++            narrowed = self.value(kind, value.low, value.high)
++            if kind in CHAR_KINDS:
++                # The cast yields a character, but every use of it is promoted.
++                return bounded('int', narrowed.low, narrowed.high)
++            return narrowed
+         if isinstance(node, ast.TernaryOp):
+             result_kind=self.expression_kind(node,env)
+             condition = ev(node.cond)
+@@ -1605,7 +1629,12 @@
+         env = {}
+         for parameter, value in zip(params, arguments):
+             parameter_kind = self.scalar_type(parameter)
+-            if parameter_kind not in NUMERIC_KINDS or parameter.name in env or value.kind not in NUMERIC_KINDS:
++            # A character parameter is ordinary storage with a complete declared
++            # domain. Only the binding accepts it; record members, bitwise
++            # operands and constant-expression casts stay numeric-only, and every
++            # read of the parameter promotes to int before any arithmetic.
++            admissible = (*NUMERIC_KINDS, *CHAR_KINDS)
++            if parameter_kind not in admissible or parameter.name in env or value.kind not in admissible:
+                 raise Unsupported('unsupported or duplicate parameter')
+             env[parameter.name] = self.value(parameter_kind, value.low, value.high)
+         self.stack.append(name)
+@@ -1664,7 +1693,7 @@
+     unsigned parameter is as complete a domain as an int one. A pointer never
+     qualifies: its extent and validity come from outside the function.
+     """
+-    return UNSIGNED_LIMITS.get(kind, LIMITS.get(kind))
++    return UNSIGNED_LIMITS.get(kind, CHAR_LIMITS.get(kind, LIMITS.get(kind)))
+ 
+ 
+ def full_domain_arguments(proof, name):
+--- test_parse_aids.py
++++ test_parse_aids.py
+@@ -67,13 +67,24 @@
+         state.parsed_functions(code)
+ 
+ 
+-def test_byte_width_alias_parses_but_still_abstains():
+-    # int8_t/uint8_t resolve to character kinds, which this model does not carry
+-    # yet (plan 3.3). Declaring the aid must therefore buy parsing only: the use
+-    # still declines instead of borrowing an int domain. Letting the row parse is
+-    # strictly better than a parse blocker, because other functions in the same
+-    # candidate can still be proved.
++def test_byte_width_alias_narrows_through_its_character_kind():
++    # int8_t/uint8_t resolve to character kinds. Once those are carried (plan
++    # 3.3) the alias must narrow like the kind it names: a uint8_t store keeps
++    # the 0..255 domain, so the caller's range cannot escape through it.
+     code = 'int f(int seed) { uint8_t b = (uint8_t)seed; return (int)b; }'
+-    assert state.parsed_functions(code)
++    value = prove(code, 'f')
++    assert (value.low, value.high) == (0, 255)
++
++
++def test_signed_byte_width_alias_keeps_its_own_domain():
++    code = 'int f(int seed) { int8_t b = (int8_t)100; return (int)b; }'
++    value = prove(code, 'f')
++    assert (value.low, value.high) == (100, 100)
++
++
++def test_signed_narrowing_outside_the_byte_range_declines():
++    # Converting an out-of-range value to a signed character kind is
++    # implementation-defined, so it declines rather than wrapping.
++    code = 'int f(int seed) { int8_t b = (int8_t)seed; return (int)b; }'
+     with pytest.raises(state.Unsupported):
+         prove(code, 'f')
+--- /dev/null
++++ test_char_kinds.py
+@@ -0,0 +1,93 @@
++"""Twins for character storage kinds and integer promotion (plan 3.3).
++
++Character kinds are storage, not arithmetic: every read promotes to int, so a
++character value never reaches an arithmetic conversion as a character. These
++tests pin that, the two conversion rules that differ by signedness, and the
++platform guard on plain char.
++"""
++from unittest.mock import patch
++
++import pytest
++
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name='f'):
++    functions = state.parsed_functions(code)
++    proof = state.make_proof(functions)
++    with state._RecursionLimit():
++        return proof.call(name, state.full_domain_arguments(proof, name))
++
++
++def bounds(code, name='f'):
++    value = prove(code, name)
++    return (value.low, value.high)
++
++
++def test_character_parameter_carries_its_declared_domain():
++    assert bounds('int f(char c) { return c; }') == (-128, 127)
++
++
++def test_unsigned_character_parameter_carries_its_own_domain():
++    assert bounds('int f(unsigned char c) { return c; }') == (0, 255)
++
++
++def test_read_of_a_character_promotes_to_int():
++    # c + c must be computed in int, not wrapped back into a character.
++    assert bounds('int f(char c) { return c + c; }') == (-256, 254)
++
++
++def test_unsigned_character_conversion_wraps():
++    # Conversion to an unsigned character is defined modulo 256.
++    assert bounds('int f(int s) { return (unsigned char)300; }') == (44, 44)
++
++
++def test_signed_character_conversion_outside_the_range_declines():
++    # Conversion of an out-of-range value to a signed character kind is
++    # implementation-defined, so it declines rather than wrapping.
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s) { return (signed char)s; }')
++
++
++def test_character_store_outside_the_portable_range_declines():
++    with pytest.raises(state.Unsupported):
++        prove('int f(int s) { char c = 0; c = (char)s; return c; }')
++
++
++def test_plain_char_declines_when_its_signedness_is_not_proven():
++    # A model where plain char is not signed must refuse the proof rather than
++    # assume the pinned oracle's choice, exactly as the LP64 guard does.
++    with patch.object(state, 'PLAIN_CHAR_SIGNED', False):
++        state.parsed_functions.cache_clear()
++        with pytest.raises(state.Unsupported):
++            prove('int f(char c) { return c; }')
++    state.parsed_functions.cache_clear()
++
++
++def test_explicitly_signed_character_is_unaffected_by_the_guard():
++    # Only plain char is implementation-defined; the explicit spellings are not.
++    with patch.object(state, 'PLAIN_CHAR_SIGNED', False):
++        state.parsed_functions.cache_clear()
++        assert bounds('int f(signed char c) { return c; }') == (-128, 127)
++        assert bounds('int f(unsigned char c) { return c; }') == (0, 255)
++    state.parsed_functions.cache_clear()
++
++
++def test_character_array_cell_keeps_the_portable_range():
++    code = ('int f(int s) { char buf[4]; buf[0] = (char)65; buf[1] = (char)66;'
++            ' return buf[0] + buf[1]; }')
++    assert bounds(code) == (131, 131)
++
++
++def test_character_heap_cell_read_before_write_declines():
++    code = ('int f(int s) { char *p = malloc(4 * sizeof(char)); if (p == 0) return 0;'
++            ' int v = p[0]; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_calloc_character_heap_starts_zeroed():
++    code = ('int f(int s) { char *p = calloc(4, sizeof(char)); if (p == 0) return 0;'
++            ' int v = p[3]; free(p); return v; }')
++    assert bounds(code) == (0, 0)

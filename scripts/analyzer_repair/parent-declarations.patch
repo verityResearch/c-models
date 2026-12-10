@@ -1,0 +1,200 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -66,6 +66,8 @@
+     def __init__(self):
+         super().__init__()
+         self.records = {}
++        self.aliases = {}
++        self.constants = {}
+ 
+ 
+ INTEGER_KINDS = ('int', 'long')
+@@ -127,12 +129,62 @@
+     functions = FunctionTable()
+     for node in tree.ext[1:]:
+         if (isinstance(node,c_ast.Decl) and node.name is None
++                and isinstance(node.type,c_ast.Enum) and node.type.values):
++            if node.quals or node.storage or node.funcspec:
++                raise Unsupported('decorated enum definition')
++            next_value=0
++            for item in node.type.values.enumerators:
++                if item.name in functions.constants or item.name in functions or item.name in functions.aliases:
++                    raise Unsupported('duplicate enum identifier')
++                if len(functions.constants)>=256:
++                    raise Unsupported('enum constant capacity')
++                value=None
++                if item.value is not None:
++                    # C integer constant expressions cannot call functions or
++                    # read storage, even when abstract evaluation could do so.
++                    pending=[item.value]
++                    while pending:
++                        part=pending.pop()
++                        if not isinstance(part,(c_ast.Constant,c_ast.ID,c_ast.BinaryOp,c_ast.UnaryOp,c_ast.TernaryOp)):
++                            raise Unsupported('unsupported enum constant expression')
++                        if isinstance(part,c_ast.ID) and part.name not in functions.constants:
++                            raise Unsupported('nonconstant enum initializer')
++                        pending.extend(child for _,child in part.children())
++                    value=StateProof(functions,exact=True).expr(item.value,{})
++                    value=bounded('int',value.low,value.high)
++                else:
++                    value=bounded('int',next_value,next_value)
++                functions.constants[item.name]=value
++                next_value=value.low+1
++            continue
++        if isinstance(node,c_ast.Typedef):
++            if (node.quals or node.storage!=['typedef'] or not isinstance(node.type,c_ast.TypeDecl)
++                    or node.type.quals or node.name=='size_t' or node.name in functions.aliases
++                    or node.name in functions or node.name in functions.constants):
++                raise Unsupported('unsupported or duplicate typedef')
++            target=node.type.type
++            if isinstance(target,c_ast.Struct) and target.name:
++                if target.decls:
++                    if target.name in functions.records:
++                        raise Unsupported('duplicate typedef record')
++                    functions.records[target.name]=target
++                if target.name not in functions.records:
++                    raise Unsupported('incomplete typedef record')
++                kind='record:global:'+target.name
++            elif isinstance(target,c_ast.IdentifierType):
++                kind=StateProof(functions).type_names(node.type)
++            else:
++                raise Unsupported('unsupported typedef target')
++            functions.aliases[node.name]=kind
++            continue
++        if (isinstance(node,c_ast.Decl) and node.name is None
+                 and isinstance(node.type,c_ast.Struct) and node.type.name and node.type.decls):
+             if node.quals or node.storage or node.funcspec or node.type.name in functions.records:
+                 raise Unsupported('duplicate or decorated record definition')
+             functions.records[node.type.name] = node.type
+             continue
+-        if not isinstance(node, c_ast.FuncDef) or node.decl.name in functions:
++        if (not isinstance(node, c_ast.FuncDef) or node.decl.name in functions
++                or node.decl.name in functions.constants or node.decl.name in functions.aliases):
+             raise Unsupported('globals, typedefs, prototypes or duplicate definitions')
+         if node.decl.storage not in ([], ['static']) or node.decl.funcspec:
+             raise Unsupported('unsupported function declaration')
+@@ -206,6 +258,8 @@
+                 or not isinstance(typ.type, ast.IdentifierType)):
+             raise Unsupported('unsupported type')
+         names = typ.type.names
++        if len(names)==1 and names[0] in getattr(self.functions,'aliases',{}):
++            return self.functions.aliases[names[0]]
+         if names == ['int']:
+             return 'int'
+         if names in (['long'], ['long', 'int']):
+@@ -226,6 +280,8 @@
+         return self.type_names(declaration.type)
+ 
+     def read(self, name, env):
++        if name not in env and name in getattr(self.functions,'constants',{}):
++            return self.functions.constants[name]
+         value = env.get(name)
+         if not isinstance(value, (Bounds,Record)):
+             raise Unsupported('uninitialized or non-scalar read')
+--- forced_edge_graph.py
++++ forced_edge_graph.py
+@@ -251,8 +251,14 @@
+                 if 'malloc' in env or 'malloc' in self.functions or node.init.args is None or len(node.init.args.exprs)!=1:
+                     raise s.Unsupported('unsupported graph allocator')
+                 size=node.init.args.exprs[0]
+-                if not (isinstance(size,a.UnaryOp) and size.op=='sizeof' and isinstance(size.expr,a.UnaryOp)
+-                        and size.expr.op=='*' and isinstance(size.expr.expr,a.ID) and size.expr.expr.name==node.name):
++                sized=False
++                if isinstance(size,a.UnaryOp) and size.op=='sizeof':
++                    if isinstance(size.expr,a.Typename):
++                        sized=self.type_names(size.expr.type)==kind[4:]
++                    elif (isinstance(size.expr,a.UnaryOp) and size.expr.op=='*'
++                          and isinstance(size.expr.expr,a.ID) and size.expr.expr.name==node.name):
++                        sized=True
++                if not sized:
+                     raise s.Unsupported('graph allocation size not tied to pointed type')
+                 heap=env[HEAP]
+                 if len(heap.objects)>=MAX_OBJECTS:raise s.Unsupported('graph object capacity')
+--- test_v6.py
++++ test_v6.py
+@@ -231,7 +231,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 254
++    assert len(complete) == 255
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+@@ -246,6 +246,8 @@
+         '721803bf27af', '90fb3b1fa829', '9e0423bc0de4', 'a67905e2259c',
+         'bca0aecb0460', 'd276d9da468b', 'eac3e26d8cd1', 'ed590e444cc9',
+         'f434c878d037',
++        '43613a59c999', '664b5ef4740a', '90f557bef83e', '9f7ec881a87f',
++        'a3f692afbcf8', 'cc6106c6c2b7', 'edd277174eb7', 'f053fc488d13',
+     } <= keys
+ 
+ 
+--- /dev/null
++++ test_declaration_state.py
+@@ -0,0 +1,65 @@
++import pytest
++from test_state_proof import prove
++from test_v6 import evidence
++from test_graph_state import SAFE
++
++
++def test_enum_constants_and_implicit_values():
++    code='enum {A=1,B=A+2,C}; int f(int x){return B+C;}'
++    assert prove(code,'f')['return_bounds']==[7,7]
++
++
++def test_enum_negative_and_conditional_constants():
++    code='enum {A=-2,B=A+1,C=(B<0)?7:8}; int f(int x){return A+C;}'
++    assert prove(code,'f')['return_bounds']==[5,5]
++
++
++def test_explicit_value_after_maximum_does_not_use_implicit_increment():
++    code='enum {A=2147483647,B=0}; int f(int x){return B;}'
++    assert prove(code,'f')['return_bounds']==[0,0]
++
++
++def test_record_typedef_allocation_uses_actual_type():
++    code=SAFE.replace('struct N {int v;struct N *next;};',
++        'typedef struct N {int v;struct N *next;} Node;').replace('sizeof *p','sizeof(Node)')
++    assert prove(code,'f')['return_bounds']==[-1,7]
++    assert prove(code.replace('sizeof(Node)','sizeof(int)'),'f') is None
++
++
++def test_local_enum_name_shadowing_uses_local_storage():
++    assert prove('enum {A=4};int f(int x){int A=9;return A;}','f')['return_bounds']==[9,9]
++    assert prove('enum {A=4};int f(int x){int A;return A;}','f') is None
++
++
++@pytest.mark.parametrize('code',[
++    'enum {A=2147483647,B}; int f(int x){return A;}',
++    'enum {A=2147483647+1}; int f(int x){return A;}',
++    'enum {A=1/0}; int f(int x){return A;}',
++    'enum {A=B,B=2}; int f(int x){return A;}',
++    'enum {A=1,A=2}; int f(int x){return A;}',
++    'int g(int x){return 1;} enum {A=g(0)}; int f(int x){return A;}',
++    'enum {A=1};int f(int x){A=2;return A;}',
++    'int global=1;int f(int x){return global;}',
++    'typedef unsigned long size_t;int f(int x){return 1;}',
++    'typedef volatile int V;int f(int x){V y=x;return y;}',
++    'typedef int *P;int f(int x){return 1;}',
++    'typedef int I;typedef long I;int f(int x){return 1;}',
++])
++def test_invalid_or_unmodeled_declarations_fail_closed(code):
++    assert prove(code,'f') is None
++
++
++def test_scalar_alias_keeps_full_declared_domain():
++    assert prove('typedef long L;typedef L M;int f(M x){return (int)(x%7);}','f')['domains']==['long']
++    assert prove('typedef long L;int f(L x){return (int)((x+1)%7);}','f') is None
++
++
++def test_named_record_typedef_retains_layout_and_lifetime():
++    code=SAFE.replace('struct N {int v;struct N *next;};',
++        'typedef struct N {int v;struct N *next;} Node;').replace('struct N *p','Node *p')
++    assert prove(code,'f')['return_bounds']==[-1,7]
++    assert prove(code.replace('free(p);','free(p);free(p);'),'f') is None
++
++
++def test_original_enum_graph_root():
++    assert prove(evidence('0489b1ffc4ec'),'f_89842') is not None

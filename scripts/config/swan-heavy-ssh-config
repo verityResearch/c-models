@@ -1,0 +1,7 @@
+Host github-llama-cmodels
+    HostName github.com
+    HostKeyAlias github.com
+    User git
+    IdentityFile /home/user-runner-swan-heavy/.ssh/c-models-llama-ro-ed25519
+    IdentitiesOnly yes
+    StrictHostKeyChecking yes

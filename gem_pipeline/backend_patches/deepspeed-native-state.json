@@ -1,0 +1,54 @@
+{
+  "schema_version": 1,
+  "package": "deepspeed",
+  "upstream_version": "0.19.6",
+  "patched_version": "0.19.6+cmodels.1",
+  "native_state_abi": 1,
+  "upstream_archive": {
+    "filename": "deepspeed-0.19.6.tar.gz",
+    "sha256": "31593acffbe4794c74446094122b1bc29d8c73a137e37aff899ca4a6480df2d8",
+    "root": "deepspeed-0.19.6"
+  },
+  "patch": {
+    "filename": "deepspeed-0.19.6-native-state.patch",
+    "sha256": "010fcfe340e8e096f461e2b3a6d9461ac92f078bb34c019aef0267e6248db903"
+  },
+  "build_string": "+cmodels.1",
+  "files": [
+    {
+      "path": "csrc/includes/cpu_adam.h",
+      "before_sha256": "860efc966eb408c56b277606346b85b7c2f2889db9740090178b70831e5f9584",
+      "after_sha256": "5f8ea8866eb4724093ff10bbe6184af176286cb52393033fa931273410147969"
+    },
+    {
+      "path": "csrc/adam/cpu_adam.cpp",
+      "before_sha256": "44271ce30ed9b15781b249780577303775a45535bb33fac6e856c40dbd6beabd",
+      "after_sha256": "e79168cdd6c34766835702eed60ee13abff73bc7cac4d95856048ed7834e2384"
+    },
+    {
+      "path": "csrc/adam/cpu_adam_impl.cpp",
+      "before_sha256": "27bf2f662fc119c53902011b4cc59ba4e7527b9ade56a13c8b4f1ba1f5f038ee",
+      "after_sha256": "d22d2e5a8092b980aa90fdd755b1ea13528f0bd45c308e83508e529c29484ba4"
+    },
+    {
+      "path": "deepspeed/ops/csrc/includes/cpu_adam.h",
+      "before_sha256": "860efc966eb408c56b277606346b85b7c2f2889db9740090178b70831e5f9584",
+      "after_sha256": "5f8ea8866eb4724093ff10bbe6184af176286cb52393033fa931273410147969"
+    },
+    {
+      "path": "deepspeed/ops/csrc/adam/cpu_adam.cpp",
+      "before_sha256": "44271ce30ed9b15781b249780577303775a45535bb33fac6e856c40dbd6beabd",
+      "after_sha256": "e79168cdd6c34766835702eed60ee13abff73bc7cac4d95856048ed7834e2384"
+    },
+    {
+      "path": "deepspeed/ops/csrc/adam/cpu_adam_impl.cpp",
+      "before_sha256": "27bf2f662fc119c53902011b4cc59ba4e7527b9ade56a13c8b4f1ba1f5f038ee",
+      "after_sha256": "d22d2e5a8092b980aa90fdd755b1ea13528f0bd45c308e83508e529c29484ba4"
+    },
+    {
+      "path": "deepspeed/ops/adam/cpu_adam.py",
+      "before_sha256": "8a65f2a4b90df3e25cc0d21f81c53e10c3f5fffffa5178c2a7bd91c065641cac",
+      "after_sha256": "8eeaf7b12538f0d0b1a7fed7ed511fffcbb7ac71c8cafe264562a253ed6886af"
+    }
+  ]
+}

@@ -1,0 +1,248 @@
+--- a/csrc/includes/cpu_adam.h
++++ b/csrc/includes/cpu_adam.h
+@@ -12,6 +12,8 @@
+ #include <torch/extension.h>
+ #include <cassert>
+ #include <cstdint>
++#include <cmath>
++#include <tuple>
+ #include "simd.h"
+ 
+ #define STEP(SPAN)                                                           \
+@@ -57,6 +59,26 @@
+     STEP(1)
+     STEP(4)
+     STEP(8)
++    using NativeState = std::tuple<size_t, float, float, float, float>;
++    NativeState GetNativeState() const
++    {
++        return std::make_tuple(_step, _betta1, _betta2, _betta1_t, _betta2_t);
++    }
++    void SetNativeState(size_t step, float beta1, float beta2, float power1, float power2)
++    {
++        TORCH_CHECK(std::isfinite(beta1) && beta1 >= 0 && beta1 < 1 &&
++                        std::isfinite(beta2) && beta2 >= 0 && beta2 < 1 &&
++                        std::isfinite(power1) && power1 >= 0 && power1 <= 1 &&
++                        std::isfinite(power2) && power2 >= 0 && power2 <= 1,
++                    "invalid CPUAdam native cache state");
++        TORCH_CHECK(step != 0 || (power1 == 1 && power2 == 1),
++                    "initial CPUAdam cache powers must be one");
++        _step = step;
++        _betta1 = beta1;
++        _betta2 = beta2;
++        _betta1_t = power1;
++        _betta2_t = power2;
++    }
+     inline void IncrementStep(size_t step, float beta1, float beta2)
+     {
+         if (beta1 != _betta1 || beta2 != _betta2) {
+@@ -211,6 +233,14 @@
+                           bool adamw_mode = true,
+                           bool should_log = false);
+ 
++Adam_Optimizer::NativeState get_adam_native_state(int optimizer_id);
++void set_adam_native_state(int optimizer_id,
++                           size_t step,
++                           float beta1,
++                           float beta2,
++                           float power1,
++                           float power2);
++
+ int ds_adam_step(int optimizer_id,
+                  size_t step,
+                  float lr,
+--- a/csrc/adam/cpu_adam.cpp
++++ b/csrc/adam/cpu_adam.cpp
+@@ -12,6 +12,9 @@
+     m.def("adam_rollback", &ds_adam_rollback, "DeepSpeed CPU Adam rollback (C++)");
+     m.def("create_adam", &create_adam_optimizer, "DeepSpeed CPU Adam (C++)");
+     m.def("destroy_adam", &destroy_adam_optimizer, "DeepSpeed CPU Adam destroy (C++)");
++    m.def("cpu_adam_native_state_version", []() { return 1; });
++    m.def("get_adam_native_state", &get_adam_native_state, "Read CPUAdam native cache (C++)");
++    m.def("set_adam_native_state", &set_adam_native_state, "Restore CPUAdam native cache (C++)");
+ 
+     // ZenFlowAdam: the native CPU Adam backing ZenFlow's overlapped optimizer step. create /
+     // register_group / destroy set up the handle-indexed pinned pool (used by the worker process).
+--- a/csrc/adam/cpu_adam_impl.cpp
++++ b/csrc/adam/cpu_adam_impl.cpp
+@@ -354,6 +354,24 @@
+         printf("Error in Adam rollback for optimizer #%d: %s\n", optimizer_id, e.what());
+         return -1;
+     }
++}
++
++Adam_Optimizer::NativeState get_adam_native_state(int optimizer_id)
++{
++    TORCH_CHECK(s_optimizers.count(optimizer_id), "unknown CPUAdam optimizer handle");
++    return std::static_pointer_cast<Adam_Optimizer>(s_optimizers.at(optimizer_id))->GetNativeState();
++}
++
++void set_adam_native_state(int optimizer_id,
++                           size_t step,
++                           float beta1,
++                           float beta2,
++                           float power1,
++                           float power2)
++{
++    TORCH_CHECK(s_optimizers.count(optimizer_id), "unknown CPUAdam optimizer handle");
++    std::static_pointer_cast<Adam_Optimizer>(s_optimizers.at(optimizer_id))
++        ->SetNativeState(step, beta1, beta2, power1, power2);
+ }
+ 
+ int destroy_adam_optimizer(int optimizer_id)
+--- a/deepspeed/ops/csrc/includes/cpu_adam.h
++++ b/deepspeed/ops/csrc/includes/cpu_adam.h
+@@ -12,6 +12,8 @@
+ #include <torch/extension.h>
+ #include <cassert>
+ #include <cstdint>
++#include <cmath>
++#include <tuple>
+ #include "simd.h"
+ 
+ #define STEP(SPAN)                                                           \
+@@ -57,6 +59,26 @@
+     STEP(1)
+     STEP(4)
+     STEP(8)
++    using NativeState = std::tuple<size_t, float, float, float, float>;
++    NativeState GetNativeState() const
++    {
++        return std::make_tuple(_step, _betta1, _betta2, _betta1_t, _betta2_t);
++    }
++    void SetNativeState(size_t step, float beta1, float beta2, float power1, float power2)
++    {
++        TORCH_CHECK(std::isfinite(beta1) && beta1 >= 0 && beta1 < 1 &&
++                        std::isfinite(beta2) && beta2 >= 0 && beta2 < 1 &&
++                        std::isfinite(power1) && power1 >= 0 && power1 <= 1 &&
++                        std::isfinite(power2) && power2 >= 0 && power2 <= 1,
++                    "invalid CPUAdam native cache state");
++        TORCH_CHECK(step != 0 || (power1 == 1 && power2 == 1),
++                    "initial CPUAdam cache powers must be one");
++        _step = step;
++        _betta1 = beta1;
++        _betta2 = beta2;
++        _betta1_t = power1;
++        _betta2_t = power2;
++    }
+     inline void IncrementStep(size_t step, float beta1, float beta2)
+     {
+         if (beta1 != _betta1 || beta2 != _betta2) {
+@@ -211,6 +233,14 @@
+                           bool adamw_mode = true,
+                           bool should_log = false);
+ 
++Adam_Optimizer::NativeState get_adam_native_state(int optimizer_id);
++void set_adam_native_state(int optimizer_id,
++                           size_t step,
++                           float beta1,
++                           float beta2,
++                           float power1,
++                           float power2);
++
+ int ds_adam_step(int optimizer_id,
+                  size_t step,
+                  float lr,
+--- a/deepspeed/ops/csrc/adam/cpu_adam.cpp
++++ b/deepspeed/ops/csrc/adam/cpu_adam.cpp
+@@ -12,6 +12,9 @@
+     m.def("adam_rollback", &ds_adam_rollback, "DeepSpeed CPU Adam rollback (C++)");
+     m.def("create_adam", &create_adam_optimizer, "DeepSpeed CPU Adam (C++)");
+     m.def("destroy_adam", &destroy_adam_optimizer, "DeepSpeed CPU Adam destroy (C++)");
++    m.def("cpu_adam_native_state_version", []() { return 1; });
++    m.def("get_adam_native_state", &get_adam_native_state, "Read CPUAdam native cache (C++)");
++    m.def("set_adam_native_state", &set_adam_native_state, "Restore CPUAdam native cache (C++)");
+ 
+     // ZenFlowAdam: the native CPU Adam backing ZenFlow's overlapped optimizer step. create /
+     // register_group / destroy set up the handle-indexed pinned pool (used by the worker process).
+--- a/deepspeed/ops/csrc/adam/cpu_adam_impl.cpp
++++ b/deepspeed/ops/csrc/adam/cpu_adam_impl.cpp
+@@ -354,6 +354,24 @@
+         printf("Error in Adam rollback for optimizer #%d: %s\n", optimizer_id, e.what());
+         return -1;
+     }
++}
++
++Adam_Optimizer::NativeState get_adam_native_state(int optimizer_id)
++{
++    TORCH_CHECK(s_optimizers.count(optimizer_id), "unknown CPUAdam optimizer handle");
++    return std::static_pointer_cast<Adam_Optimizer>(s_optimizers.at(optimizer_id))->GetNativeState();
++}
++
++void set_adam_native_state(int optimizer_id,
++                           size_t step,
++                           float beta1,
++                           float beta2,
++                           float power1,
++                           float power2)
++{
++    TORCH_CHECK(s_optimizers.count(optimizer_id), "unknown CPUAdam optimizer handle");
++    std::static_pointer_cast<Adam_Optimizer>(s_optimizers.at(optimizer_id))
++        ->SetNativeState(step, beta1, beta2, power1, power2);
+ }
+ 
+ int destroy_adam_optimizer(int optimizer_id)
+--- a/deepspeed/ops/adam/cpu_adam.py
++++ b/deepspeed/ops/adam/cpu_adam.py
+@@ -3,6 +3,8 @@
+ 
+ # DeepSpeed Team
+ 
++import math
++import struct
+ import torch
+ from cpuinfo import get_cpu_info
+ from deepspeed.utils import logger
+@@ -89,6 +91,9 @@
+         self.adam_w_mode = adamw_mode
+         self.fp32_optimizer_states = fp32_optimizer_states
+         self.ds_opt_adam = CPUAdamBuilder().load()
++        native_version = getattr(self.ds_opt_adam, "cpu_adam_native_state_version", None)
++        if not callable(native_version) or native_version() != 1:
++            raise RuntimeError("CPUAdam native-state ABI v1 is required; rebuild the extension")
+ 
+         self.ds_opt_adam.create_adam(self.opt_id, lr, betas[0], betas[1], eps, weight_decay, adamw_mode,
+                                      should_log_le("info"))
+@@ -102,6 +107,42 @@
+         super(DeepSpeedCPUAdam, self).__setstate__(state)
+         for group in self.param_groups:
+             group.setdefault('amsgrad', False)
++
++    @staticmethod
++    def _validated_native_state(state):
++        keys = {"version", "step", "betas", "beta_powers"}
++        if type(state) is not dict or set(state) != keys:
++            raise ValueError("CPUAdam checkpoint requires complete native-state v1")
++        if (type(state["version"]) is not int or state["version"] != 1 or
++                type(state["step"]) is not int or not 0 <= state["step"] < 2**(8 * struct.calcsize("P"))):
++            raise ValueError("invalid CPUAdam native-state version or step")
++        for key in ("betas", "beta_powers"):
++            values = state[key]
++            if type(values) is not list or len(values) != 2:
++                raise ValueError("CPUAdam native cache requires two values per field")
++            for value in values:
++                if (type(value) is not float or not math.isfinite(value) or not 0 <= value <= 1 or
++                        (key == "betas" and value == 1) or
++                        struct.unpack("f", struct.pack("f", value))[0] != value):
++                    raise ValueError("CPUAdam native cache values must be exact finite FP32 values")
++        if state["step"] == 0 and state["beta_powers"] != [1.0, 1.0]:
++            raise ValueError("initial CPUAdam cache powers must be one")
++        return state
++
++    def state_dict(self):
++        state = super().state_dict()
++        step, beta1, beta2, power1, power2 = self.ds_opt_adam.get_adam_native_state(self.opt_id)
++        state["cpu_adam_native_state"] = self._validated_native_state({
++            "version": 1, "step": step, "betas": [beta1, beta2], "beta_powers": [power1, power2]})
++        return state
++
++    def load_state_dict(self, state_dict):
++        native = self._validated_native_state(state_dict.get("cpu_adam_native_state"))
++        base = dict(state_dict)
++        del base["cpu_adam_native_state"]
++        super().load_state_dict(base)
++        self.ds_opt_adam.set_adam_native_state(self.opt_id, native["step"], *native["betas"],
++                                               *native["beta_powers"])
+ 
+     @torch.no_grad()
+     def step(self, closure=None):

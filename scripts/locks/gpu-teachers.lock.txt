@@ -1,0 +1,23 @@
+# Lock for scripts/train_gpu_teachers.py on slate (D-20261002-03).
+# Versions match Maple's tested CPU teacher env (localAgent validator-lora/cpu-env) except:
+#   torch: same 2.12.1, CUDA 13.0 build (slate driver 595.91 / CUDA 13.2, sm_120);
+#   bitsandbytes: added for 4-bit loading.
+# Install: python -m pip install --no-index --find-links <wheels> -r scripts/locks/gpu-teachers.lock.txt
+# Fetch wheels on hp: torch from https://download.pytorch.org/whl/cu130, the rest from PyPI.
+# CPython 3.12.
+torch==2.12.1+cu130
+transformers==5.12.1
+peft==0.21.0
+accelerate==1.14.0
+bitsandbytes==0.50.2
+safetensors==0.8.0
+tokenizers==0.22.2
+huggingface_hub==1.21.0
+numpy==2.5.3
+Jinja2==3.1.6
+PyYAML==6.0.3
+regex==2026.9.10
+tqdm==4.70.1
+packaging==26.3
+filelock==3.32.3
+fsspec==2026.7.0

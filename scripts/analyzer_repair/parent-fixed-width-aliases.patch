@@ -1,0 +1,132 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -79,6 +79,19 @@
+                 'unsigned long long':8,'size_t':8}
+ 
+ 
++# Fixed-width names on the pinned GCC13 x86-64 LP64 oracle. Only widths this
++# model already proves are declared; anything else stays a parse blocker rather
++# than an unwidened guess. Each name is reserved against redefinition exactly as
++# size_t is, so candidate code cannot silently change a proven width.
++PARSE_AID_TARGETS = (('size_t', 'unsigned long'), ('int8_t', 'signed char'),
++                     ('uint8_t', 'unsigned char'), ('int32_t', 'int'),
++                     ('uint32_t', 'unsigned int'), ('int64_t', 'long'),
++                     ('uint64_t', 'unsigned long'), ('intptr_t', 'long'),
++                     ('uintptr_t', 'unsigned long'), ('ptrdiff_t', 'long'))
++PARSE_AIDS = ''.join(f'typedef {target} {name};\n' for name, target in PARSE_AID_TARGETS)
++AID_NAMES = tuple(name for name, _ in PARSE_AID_TARGETS)
++
++
+ def bounded(kind, low, high, *, ub=False):
+     # Integer widths are LP64. Storage and work caps are separate constraints.
+     limits = UNSIGNED_LIMITS.get(kind,LIMITS.get(kind))
+@@ -147,10 +160,15 @@
+     from pycparser import CParser, c_ast
+     if len(code) > 65536 or '#' in code:
+         raise Unsupported('requires bounded compiler-active text')
+-    # Parsing aid for the explicitly qualified LP64 lane, not width inference.
+-    tree = CParser().parse('typedef unsigned long size_t;\n' + code)
++    # Parsing aids for the explicitly qualified LP64 lane, not width inference.
++    tree = CParser().parse(PARSE_AIDS + code)
+     functions = FunctionTable()
+-    for node in tree.ext[1:]:
++    # size_t keeps its dedicated handling in type_names; the remaining aids
++    # resolve through the alias table, the same path a candidate's own typedef
++    # takes, so no width is special-cased at a use site.
++    functions.aliases.update({name: target for name, target in PARSE_AID_TARGETS
++                              if name != 'size_t'})
++    for node in tree.ext[len(AID_NAMES):]:
+         if (isinstance(node,c_ast.Decl) and node.name is None
+                 and isinstance(node.type,c_ast.Enum) and node.type.values):
+             if node.quals or node.storage or node.funcspec:
+@@ -190,7 +208,7 @@
+             continue
+         if isinstance(node,c_ast.Typedef):
+             if (node.quals or node.storage!=['typedef'] or not isinstance(node.type,c_ast.TypeDecl)
+-                    or node.type.quals or node.name=='size_t' or node.name in functions.aliases
++                    or node.type.quals or node.name in AID_NAMES or node.name in functions.aliases
+                     or node.name in functions or node.name in functions.constants):
+                 raise Unsupported('unsupported or duplicate typedef')
+             target=node.type.type
+--- /dev/null
++++ test_parse_aids.py
+@@ -0,0 +1,79 @@
++"""Refutation twins for the LP64 fixed-width parsing aids (plan 1.1).
++
++The aids let the analyzer read a fixed-width name, so each test pins the boundary
++of that permission: a modelled width resolves to its LP64 target, an unmodelled
++one still declines, and candidate code cannot redefine an aid to move a proven
++width underneath the analyzer.
++
++A fixed-width *root parameter* is a separate permission (a complete declared
++domain for unsigned roots, plan 1.3); these tests keep the aids on internal
++declarations so 1.1 is measured on its own.
++"""
++import pytest
++from pycparser.plyparser import ParseError
++
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name):
++    functions = state.parsed_functions(code)
++    proof = state.make_proof(functions)
++    with state._RecursionLimit():
++        return proof.call(name, state.full_domain_arguments(proof, name))
++
++
++def test_modelled_fixed_width_resolves_to_its_lp64_target():
++    code = 'int f(int seed) { uint32_t v = (uint32_t)seed; return (int)(v >> 24); }'
++    value = prove(code, 'f')
++    assert value.kind == 'int'
++    assert (value.low, value.high) == (0, 255)
++
++
++def test_signed_fixed_width_carries_the_int_domain():
++    code = 'int f(int seed) { int32_t v = seed / 2; return v; }'
++    value = prove(code, 'f')
++    assert value.kind == 'int'
++    assert (value.low, value.high) == (-(1 << 30), (1 << 30) - 1)
++
++
++def test_aid_names_resolve_through_the_alias_table():
++    functions = state.parsed_functions('int f(int v) { return v; }')
++    assert functions.aliases['uint32_t'] == 'unsigned int'
++    assert functions.aliases['int64_t'] == 'long'
++    assert functions.aliases['uintptr_t'] == 'unsigned long'
++    # size_t keeps its dedicated handling in type_names and is not an alias.
++    assert 'size_t' not in functions.aliases
++
++
++def test_aid_declarations_are_not_mistaken_for_candidate_functions():
++    functions = state.parsed_functions('int f(int v) { return v; }')
++    assert set(functions) == {'f'}
++
++
++def test_unmodelled_width_is_declined_not_guessed():
++    # uint16_t is deliberately not declared: no modelled width exists for it, so
++    # the candidate declines at the parse boundary rather than borrowing a
++    # neighbouring type's range.
++    with pytest.raises(ParseError):
++        state.parsed_functions('int f(int seed) { uint16_t v = 0; return v; }')
++
++
++def test_candidate_cannot_redefine_an_aid_name():
++    # Redefining a reserved width would move a proven domain underneath the
++    # analyzer, so the declaration is refused.
++    code = 'typedef unsigned char uint32_t;\nint f(int v) { return v; }'
++    with pytest.raises(state.Unsupported):
++        state.parsed_functions(code)
++
++
++def test_byte_width_alias_parses_but_still_abstains():
++    # int8_t/uint8_t resolve to character kinds, which this model does not carry
++    # yet (plan 3.3). Declaring the aid must therefore buy parsing only: the use
++    # still declines instead of borrowing an int domain. Letting the row parse is
++    # strictly better than a parse blocker, because other functions in the same
++    # candidate can still be proved.
++    code = 'int f(int seed) { uint8_t b = (uint8_t)seed; return (int)b; }'
++    assert state.parsed_functions(code)
++    with pytest.raises(state.Unsupported):
++        prove(code, 'f')

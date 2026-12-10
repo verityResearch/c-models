@@ -1,0 +1,66 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -185,7 +185,7 @@
+             cells, low, high = self.array_access(node, env, depth)
+             selected = cells[low:high + 1]
+             if any(value is None for value in selected):
+-                raise Overflow('possibly uninitialized array read')
++                raise Unsupported('possibly uninitialized array read')
+             return self.joined(selected)
+         if isinstance(node, ast.Cast):
+             kind = self.type_names(node.to_type.type)
+@@ -482,21 +482,35 @@
+ 
+     def switch(self, node, env):
+         ast = self.ast
+-        self.expr(node.cond, env)
++        selector = self.expr(node.cond, env)
+         if not isinstance(node.stmt, ast.Compound):
+             raise Unsupported('unsupported switch')
+         cases, defaults, values = set(), 0, []
++        branches, selected, default = [], None, None
++        for case in node.stmt.block_items or []:
++            if isinstance(case, ast.Case):
++                value = self.expr(case.expr, env)
++                if value.low != value.high or value.low in cases:
++                    raise Unsupported('nonconstant or duplicate case')
++                cases.add(value.low)
++                if selector.low == selector.high == value.low:
++                    selected = case
++            elif isinstance(case, ast.Default):
++                defaults += 1
++                default = case
++            else:
++                raise Unsupported('unsupported switch statement')
++            branches.append(case)
++        if defaults != 1:
++            raise Unsupported('incomplete switch or path capacity')
++        if self.exact:
++            if selector.low != selector.high:
++                raise Unsupported('inexact switch selector')
++            branches = [selected if selected is not None else default]
+         frame = Frame(loop=False)
+         self.frames.append(frame)
+         try:
+-            for case in node.stmt.block_items or []:
+-                if isinstance(case, ast.Case):
+-                    value = self.expr(case.expr, env)
+-                    if value.low != value.high or value.low in cases:
+-                        raise Unsupported('nonconstant or duplicate case')
+-                    cases.add(value.low)
+-                elif isinstance(case, ast.Default): defaults += 1
+-                else: raise Unsupported('unsupported switch statement')
++            for case in branches:
+                 states, returned = self.sequence(case.stmts or [], dict(env))
+                 if states or not (returned or frame.breaks):
+                     raise Unsupported('switch fallthrough')
+@@ -767,7 +781,8 @@
+     Evaluation is exact: every value stays a singleton, branches are decided,
+     and loops are executed concretely, so a reported witness is a real input
+     that reaches signed overflow, INT_MIN/-1, an out-of-range shift, an
+-    out-of-bounds index or an indeterminate array read. ``None`` means no
++    out-of-bounds index. Indeterminate reads remain unsupported, not confirmed
++    UB witnesses. ``None`` means no
+     corner input was confirmed, not that the function is safe.
+     """
+     try:

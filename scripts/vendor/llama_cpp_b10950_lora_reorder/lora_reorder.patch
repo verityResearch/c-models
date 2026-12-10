@@ -1,0 +1,65 @@
+--- a/convert_lora_to_gguf.py
++++ b/convert_lora_to_gguf.py
+@@ -162,6 +162,18 @@
+     def reshape_as(self, other: Tensor) -> LoraTorchTensor:
+         return self.reshape(*other.shape)
+ 
++    def _reorder_axis(self, dim: int, idx: Tensor) -> "LoraTorchTensor":
++        # Permute one axis of the (out, in) weight view by index map `idx`, applied to the
++        # matching low-rank factor: output dim -> B rows; input (last) dim -> A columns.
++        shape = self.shape
++        if dim < 0:
++            dim += len(shape)
++        if dim == len(shape) - 1:
++            assert idx.shape[0] == self._lora_A.shape[-1], "col perm length != A in-dim"
++            return LoraTorchTensor(self._lora_A.index_select(-1, idx), self._lora_B)
++        assert idx.shape[0] == self._lora_B.shape[dim], "row perm length != B out-dim"
++        return LoraTorchTensor(self._lora_A, self._lora_B.index_select(dim, idx))
++
+     def view(self, *size: int) -> LoraTorchTensor:
+         return self.reshape(*size)
+ 
+@@ -544,3 +556,20 @@
+         logger.info("Exporting model...")
+         model_instance.write()
+         logger.info(f"Model successfully exported to {model_instance.fname_out}")
++
++        # Expert LoRA (qexperts.ExpertLoRA, spec 2026-10-10): a SEPARATE adapter file next to the attention
++        # adapter, because llama.cpp keeps one alpha per adapter file. expert_lora_gguf.convert fails closed on
++        # missing keys, shape / rank / layer mismatches, pads the rank to a multiple of 32 and rescales alpha.
++        expert_st = dir_lora / "expert_lora.safetensors"
++        if expert_st.is_file():
++            if args.dry_run:
++                logger.info(f"dry run: not converting {expert_st}")
++            else:
++                sys.path.insert(0, str(Path(__file__).parent))
++                import expert_lora_gguf
++                fo = Path(model_instance.fname_out)
++                out_dir = fo if fo.is_dir() else fo.parent
++                r = expert_lora_gguf.convert(dir_lora, out_dir / expert_lora_gguf.OUT_NAME,
++                                             gguf.MODEL_ARCH_NAMES[model_class.model_arch])
++                logger.info(f"Expert adapter exported to {r['out']} (rank {r['rank']} -> {r['padded_rank']}, "
++                            f"alpha {r['alpha']} -> {r['alpha_gguf']}, layers {r['layers']})")
+--- a/conversion/qwen.py
++++ b/conversion/qwen.py
+@@ -469,6 +469,20 @@
+         shape = list(tensor.shape)
+         if dim < 0:
+             dim += len(shape)
++        # LoRA factors cannot be reshaped across the rank dim. _reorder_v_heads is a pure
++        # permutation P along `dim`; for a low-rank delta P(B @ A) with the reorder on the
++        # output dim equals (P @ B) @ A, and on the input dim equals B @ (A @ P). So apply the
++        # SAME index permutation to the matching factor and leave the other untouched.
++        if hasattr(tensor, "_reorder_axis"):
++            import torch as _torch
++            n = shape[dim]
++            assert n == num_k_heads * num_v_per_k * head_dim, (
++                f"LoRA reorder: axis {dim} size {n} != base row count "
++                f"{num_k_heads * num_v_per_k * head_dim}")
++            idx = (_torch.arange(n, dtype=_torch.long)
++                   .reshape(num_k_heads, num_v_per_k, head_dim)
++                   .permute(1, 0, 2).reshape(-1))
++            return tensor._reorder_axis(dim, idx)
+         new_shape = shape[:dim] + [num_k_heads, num_v_per_k, head_dim] + shape[dim + 1:]
+         tensor = tensor.reshape(*new_shape)
+         perm = list(range(len(new_shape)))

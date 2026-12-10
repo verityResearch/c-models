@@ -1,0 +1,14 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -17,9 +17,9 @@
+ 
+ from .forced_edge_bounds import Bounds, LIMITS
+ 
+-MAX_WORK = 1 << 16
++MAX_WORK = 1 << 17
+ MAX_STATES = 16
+-MAX_ARRAY = 64
++MAX_ARRAY = 128
+ MAX_ITERATIONS = 1024
+ MAX_CALL_DEPTH = 4
+ MAX_RECURSION = 256

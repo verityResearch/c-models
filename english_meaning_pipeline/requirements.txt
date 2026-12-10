@@ -1,0 +1,8 @@
+aiohttp
+python-dotenv
+cryptography>=43
+# Student generation reuses the gem_pipeline model + tokenizer
+torch>=2.6.0
+tokenizers>=0.20
+pytest>=8.0
+sentence-transformers

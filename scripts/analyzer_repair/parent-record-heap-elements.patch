@@ -1,0 +1,147 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -387,6 +387,44 @@
+                 and node.to_type.type.type.type.names == ['void']
+                 and self.null_constant(node.expr))
+ 
++    def record_allocation_count(self, node, call, kind, typing):
++        """Element count of a record allocation stated as "count * sizeof *p".
++
++        Only the shape that names its own element type is accepted, so the count
++        never depends on a padded byte width this model does not know.
++        """
++        ast = self.ast
++
++        def names_element(operand):
++            if not (isinstance(operand, ast.UnaryOp) and operand.op == 'sizeof'):
++                return False
++            if (isinstance(operand.expr, ast.UnaryOp) and operand.expr.op == '*'
++                    and isinstance(operand.expr.expr, ast.ID)
++                    and operand.expr.expr.name == node.name):
++                return True
++            return (isinstance(operand.expr, ast.Typename)
++                    and self.type_names(operand.expr.type) == kind)
++
++        arguments = call.args.exprs
++        if len(arguments) == 2:
++            if not names_element(arguments[1]):
++                raise Unsupported('record allocation size not tied to its element')
++            counted = arguments[0]
++        elif names_element(arguments[0]):
++            return 1
++        elif (isinstance(arguments[0], ast.BinaryOp) and arguments[0].op == '*'
++                and names_element(arguments[0].right)):
++            counted = arguments[0].left
++        elif (isinstance(arguments[0], ast.BinaryOp) and arguments[0].op == '*'
++                and names_element(arguments[0].left)):
++            counted = arguments[0].right
++        else:
++            raise Unsupported('record allocation size not tied to its element')
++        count = self.expr(counted, typing)
++        if count.low != count.high or not 1 <= count.low <= MAX_ARRAY:
++            raise Unsupported('unproven allocation extent')
++        return count.low
++
+     def heap_declaration(self, node, env):
+         ast = self.ast
+         call = node.init
+@@ -396,14 +434,29 @@
+                 or len(call.args.exprs) != ALLOCATORS[allocator]):
+             raise Unsupported('unsupported allocation declaration')
+         kind = self.type_names(node.type.type)
++        typing = dict(env)
++        typing[node.name] = PointerState(kind, 'declared')
++        if kind.startswith('record:'):
++            # A record's byte width depends on the compiler's padding, which this
++            # model does not carry, so no byte total is divided here. The element
++            # count is read straight out of the "count * sizeof *p" idiom,
++            # where the sizeof names this very allocation's element type.
++            count = self.record_allocation_count(node, call, kind, typing)
++            cells = tuple(self.new_record(kind) for _ in range(count))
++            if allocator == 'calloc':
++                zeroed = self.new_record(kind)
++                cells = tuple(Record(kind, tuple((name, bounded(member.kind, 0, 0))
++                                                 for name, member in zeroed.fields))
++                              for _ in range(count))
++            allocated, failed = dict(env), dict(env)
++            allocated[node.name] = Array(cells, kind, True)
++            failed[node.name] = PointerState(kind, 'null')
++            return [allocated, failed], []
+         # An element width is what turns a byte count into a cell count. Only
+-        # scalar kinds this model already carries have one here; a record
+-        # element needs its own layout and is not handled yet.
++        # scalar kinds this model already carries have one.
+         width = SCALAR_BYTES.get(kind)
+         if width is None or kind not in (*INTEGER_KINDS, *UNSIGNED_LIMITS):
+             raise Unsupported('unsupported allocated element type')
+-        typing = dict(env)
+-        typing[node.name] = PointerState(kind, 'declared')
+         requested = [self.expr(argument, typing) for argument in call.args.exprs]
+         if any(value.low != value.high for value in requested):
+             raise Unsupported('unproven allocation extent')
+--- test_heap_allocators.py
++++ test_heap_allocators.py
+@@ -101,10 +101,59 @@
+         prove(code)
+ 
+ 
+-def test_record_element_still_declines():
+-    # A record element needs its own layout; only scalar widths are handled.
++def test_record_heap_element_count_comes_from_the_sizeof_idiom():
++    # A record's byte width depends on padding this model does not carry, so the
++    # count is taken from the allocation shape instead of dividing a byte total.
+     code = ('struct P { int a; int b; };'
+-            'int f(int s){ struct P *p = calloc(2, sizeof(struct P)); if (p == 0) return 0;'
+-            ' int v = p[0].a; free(p); return v; }')
++            'int f(int s){ struct P *p = malloc(2 * sizeof *p); if (p == 0) return 0;'
++            ' p[1].a = 5; int v = p[1].a; free(p); return v; }')
++    assert bounds(code) == (0, 5)
++
++
++def test_calloc_record_members_start_zeroed():
++    code = ('struct P { int a; int b; };'
++            'int f(int s){ struct P *p = calloc(2, sizeof *p); if (p == 0) return 0;'
++            ' int v = p[1].b; free(p); return v; }')
++    assert bounds(code) == (0, 0)
++
++
++def test_malloc_record_member_read_before_write_declines():
++    code = ('struct P { int a; int b; };'
++            'int f(int s){ struct P *p = malloc(2 * sizeof *p); if (p == 0) return 0;'
++            ' int v = p[1].b; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_record_allocation_not_tied_to_its_element_declines():
++    # A raw byte count would need the padded width, so it declines rather than
++    # guessing a layout.
++    code = ('struct P { int a; int b; };'
++            'int f(int s){ struct P *p = malloc(16); if (p == 0) return 0;'
++            ' p[0].a = 1; int v = p[0].a; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_record_allocation_sized_by_a_different_type_declines():
++    code = ('struct P { int a; int b; }; struct Q { int c; };'
++            'int f(int s){ struct P *p = malloc(2 * sizeof(struct Q)); if (p == 0) return 0;'
++            ' p[0].a = 1; int v = p[0].a; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_record_index_past_the_extent_declines():
++    code = ('struct P { int a; int b; };'
++            'int f(int s){ struct P *p = calloc(2, sizeof *p); if (p == 0) return 0;'
++            ' int v = p[2].a; free(p); return v; }')
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_record_nonconstant_count_declines():
++    code = ('struct P { int a; int b; };'
++            'int f(int s){ int n = s & 3; struct P *p = calloc(n, sizeof *p);'
++            ' if (p == 0) return 0; p[0].a = 1; int v = p[0].a; free(p); return v; }')
+     with pytest.raises(state.Unsupported):
+         prove(code)

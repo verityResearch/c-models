@@ -1,0 +1,35 @@
+{
+  "policy_metadata": {
+    "audit_arch": 3221225534,
+    "backend": "marked-pre-root-syscall-policy-x86_64-v1",
+    "elf_sha256": "895db7a0f742be6fb5d474e89084e5661dc0e2e99a1048c4e71e2799e8879cb6",
+    "image_sha256": "sha256:7f3b7743ecfe5b5ccdc1c7490ddc40b3547f7a230d5a3ad5e68a7f53c6ed79db",
+    "kernel_policy_sha256": "0d5bc24401189492a2429e0bff5c8da0f3bf12b4eae112e19c59173f66b7c8b5",
+    "live_object_policy_sha256": "386d7cba7bc181d6545b5d402964f375a1b14d8ffd34401c4aedf59bbbbcaf9a",
+    "loader_policy_sha256": "7d2e18bdf72d455d256330217d221f35fcc02e7af225973201bbe7f80c1fae7c",
+    "name": "phase1d5-eager-safe-fixture-pre-root-syscalls-v1",
+    "non_authoritative": true,
+    "normalized_sequence_sha256": "3ada987f6c09d9949b49a67c6e3d4f5661d9b9ee655c9bd18ae22fcebe73c6a1",
+    "object_closure_sha256": "f3ed18eb47293ccc6090fdbc47ab49ca10f4b68e19a86ffa12d50c1e68c4231d",
+    "object_manifest_sha256": "f3ed18eb47293ccc6090fdbc47ab49ca10f4b68e19a86ffa12d50c1e68c4231d",
+    "ordered_startup_policy_sha256": "31d50354d64317a7d6d1f02d5fd8968286ac97c20bd50c134e5df9467effc987",
+    "outer_seccomp_profile": "docker-unconfined+self-installed-allow-all-v1",
+    "pre_root_returning_syscall_count": 197,
+    "protected_start_rip": 5330689,
+    "ptrace_options": 1048831,
+    "rollout_authority": false,
+    "root_entry_rip": 4220272,
+    "root_return_rip": 4220309,
+    "schema_version": 1,
+    "seccomp_filter_transition": [
+      0,
+      1,
+      2
+    ],
+    "trace_all_launcher_sha256": "440748fe4f8e9e9637723a913a3c52372df83b6d2369077f5c0d5f6d433168e8",
+    "trace_tag": 3470,
+    "verifier_authority": false
+  },
+  "policy_sha256": "aabc8de01bf4d807461be7287b2b7139adf488978062a508a0d7a905ce029721",
+  "rules_source_policy_sha256": "e54c1273ff830c48ded1be6188b97ec302d4df969bc48886946f577155540a59"
+}

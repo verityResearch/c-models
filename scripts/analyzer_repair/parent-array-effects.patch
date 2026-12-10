@@ -1,0 +1,507 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -53,13 +53,13 @@
+ 
+ 
+ def bounded(kind, low, high, *, ub=False):
+-    # size_t is only a loop-control carrier; restricting to <=65535 is valid
+-    # for every standard size_t width. No size_t arithmetic conversions inferred.
++    # The pinned Linux size_t carrier stays in a bounded nonwrapping subset.
++    # Exceeding that modeling limit is not evidence of undefined behavior.
+     limits = (0, 65535) if kind == 'size_t' else LIMITS.get(kind)
+     if limits is None or low > high:
+         raise Unsupported('intermediate or conversion outside proven type')
+     if not limits[0] <= low <= high <= limits[1]:
+-        if ub:
++        if ub and kind in INTEGER_KINDS:
+             raise Overflow('signed arithmetic outside ' + kind)
+         raise Unsupported('intermediate or conversion outside proven type')
+     return Bounds(kind, low, high)
+@@ -72,6 +72,11 @@
+ 
+ 
+ def arithmetic_kind(left, right):
++    if ('size_t' in (left.kind, right.kind)
++            and left.kind in (*INTEGER_KINDS, 'size_t')
++            and right.kind in (*INTEGER_KINDS, 'size_t')
++            and left.low >= 0 and right.low >= 0):
++        return 'size_t'
+     if left.kind == right.kind == 'int':
+         return 'int'
+     if left.kind in INTEGER_KINDS and right.kind in INTEGER_KINDS:
+@@ -122,6 +127,9 @@
+         # value must stay a singleton, so a raised Overflow is a real input.
+         self.exact = exact
+         self.recursive = {}
++        self.return_effects = None
++        self.readonly_arrays = set()
++        self.effect_reached = set()
+ 
+     def tick(self):
+         self.work += 1
+@@ -191,6 +199,8 @@
+             if any(value is None for value in selected):
+                 raise Unsupported('possibly uninitialized array read')
+             return self.joined(selected)
++        if isinstance(node, ast.UnaryOp) and node.op == '*':
++            return self.expr(ast.ArrayRef(node.expr, ast.Constant('int','0')), env, depth + 1)
+         if isinstance(node, ast.Cast):
+             kind = self.type_names(node.to_type.type)
+             if kind not in INTEGER_KINDS:
+@@ -484,12 +494,16 @@
+ 
+     def assign(self, lvalue, value, env):
+         ast = self.ast
++        if isinstance(lvalue, ast.UnaryOp) and lvalue.op == '*':
++            return self.assign(ast.ArrayRef(lvalue.expr, ast.Constant('int','0')), value, env)
+         if isinstance(lvalue, ast.ID) and isinstance(env.get(lvalue.name), (Bounds, Uninit)):
+             kind = env[lvalue.name].kind
+             if kind == 'size_t' and value.kind != 'size_t' and value.low < 0:
+                 raise Unsupported('negative size_t conversion')
+             env[lvalue.name] = self.value(kind, value.low, value.high)
+         elif isinstance(lvalue, ast.ArrayRef):
++            if isinstance(lvalue.name, ast.ID) and lvalue.name.name in self.readonly_arrays:
++                raise Unsupported('write through const array parameter')
+             cells, low, high = self.array_access(lvalue, env)
+             kind = env[lvalue.name.name].kind
+             if kind == 'char' and not -128 <= value.low <= value.high <= 127:
+@@ -505,9 +519,120 @@
+         else:
+             raise Unsupported('nonlocal or indirect assignment')
+ 
++    def effect_function(self, call):
++        ast = self.ast
++        if not isinstance(call, ast.FuncCall) or not isinstance(call.name, ast.ID):
++            return None
++        function = self.functions.get(call.name.name)
++        if function is not None and any(isinstance(p.type, ast.PtrDecl)
++                                        for p in function.decl.type.args.params):
++            return function
++        return None
++
++    def array_effect_declaration(self, node, env):
++        """Execute a direct helper on disjoint caller arrays, retaining exits.
++
++        No pointer identity, offset, escape, recursive effect summary, or aliases
++        are assumed safe. Unsupported forms decline before producing a proof.
++        """
++        ast = self.ast
++        function = self.effect_function(node.init)
++        name = function.decl.name
++        if name in env or name in self.stack or len(self.stack) >= MAX_CALL_DEPTH:
++            raise Unsupported('aliased, shadowed or recursive effect call')
++        arguments = node.init.args.exprs if node.init.args is not None else []
++        parameters = function.decl.type.args.params
++        if len(parameters) != len(arguments):
++            raise Unsupported('effect arity mismatch')
++        local, bindings, readonly = {}, {}, set()
++        for parameter, argument in zip(parameters, arguments):
++            if parameter.name in local or parameter.storage or parameter.funcspec:
++                raise Unsupported('duplicate or decorated effect parameter')
++            if isinstance(parameter.type, ast.PtrDecl):
++                kind = self.type_names(parameter.type.type)
++                scalar = (isinstance(argument, ast.UnaryOp) and argument.op == '&'
++                          and isinstance(argument.expr, ast.ID)
++                          and isinstance(env.get(argument.expr.name), (Bounds, Uninit)))
++                actual = argument.expr if scalar else argument
++                storage = env.get(actual.name) if isinstance(actual, ast.ID) else None
++                if scalar and storage.kind == 'int':
++                    storage = Array((None if isinstance(storage, Uninit) else storage,))
++                if (parameter.type.quals or kind != 'int' or not isinstance(argument, ast.ID)
++                        and not scalar or not isinstance(storage, Array)
++                        or storage.kind != kind or actual.name in bindings.values()):
++                    raise Unsupported('unsupported or aliased array parameter')
++                bindings[parameter.name] = actual.name
++                local[parameter.name] = storage
++                if actual.name in self.readonly_arrays and not parameter.type.type.quals:
++                    raise Unsupported('discarded const effect parameter')
++                if parameter.type.type.quals:
++                    readonly.add(parameter.name)
++            else:
++                value = self.expr(argument, env)
++                local[parameter.name] = self.value(self.scalar_type(parameter), value.low, value.high)
++        self.summary_attempts += 1
++        if self.summary_attempts > MAX_SUMMARIES:
++            raise Unsupported('summary capacity')
++        result_kind = self.type_names(function.decl.type.type)
++        target_kind = self.scalar_type(node)
++        saved = self.frames, self.return_effects, self.readonly_arrays
++        self.frames, self.return_effects, self.readonly_arrays = [], [], readonly
++        self.stack.append(name)
++        try:
++            states, returned = self.sequence(function.body.block_items or [], local)
++            effects = self.return_effects
++        finally:
++            self.stack.pop()
++            self.frames, self.return_effects, self.readonly_arrays = saved
++        if states or not returned or not effects or len(effects) > MAX_STATES:
++            raise Unsupported('incomplete or excessive effect return paths')
++        output = []
++        for value, exit_state in effects:
++            converted = self.value(result_kind, value.low, value.high)
++            state = dict(env)
++            state[node.name] = self.value(target_kind, converted.low, converted.high)
++            for parameter, caller in bindings.items():
++                array = exit_state[parameter]
++                original = env[caller]
++                length = len(original.cells) if isinstance(original, Array) else 1
++                if not isinstance(array, Array) or len(array.cells) != length:
++                    raise Unsupported('escaped effect storage')
++                if caller in self.readonly_arrays and array != env[caller]:
++                    raise Unsupported('write through transitive const parameter')
++                state[caller] = (array if isinstance(original, Array)
++                                 else array.cells[0] if array.cells[0] is not None else Uninit('int'))
++            output.append(state)
++        self.effect_reached.add(name)
++        return output, []
++
+     def statement(self, node, env):
+         self.tick()
+         ast = self.ast
++        effect = node
++        if (isinstance(node, ast.Cast) and isinstance(node.to_type.type, ast.TypeDecl)
++                and isinstance(node.to_type.type.type, ast.IdentifierType)
++                and node.to_type.type.type.names == ['void']):
++            effect = node.expr
++        function = self.effect_function(effect)
++        if function is not None:
++            name = '_effect_result'
++            while name in env:
++                name += '_'
++            kind = self.type_names(function.decl.type.type)
++            declaration = ast.Decl(name, [], None, [], [],
++                                   ast.TypeDecl(name, [], None, ast.IdentifierType([kind])),
++                                   effect, None)
++            states, values = self.array_effect_declaration(declaration, env)
++            for state in states:
++                state.pop(name)
++            return states, values
++        if (isinstance(node, ast.FuncCall) and isinstance(node.name, ast.ID)
++                and node.name.name == '__attribute__' and node.name.name not in self.functions
++                and node.name.name not in env and node.args is not None
++                and len(node.args.exprs) == 1 and isinstance(node.args.exprs[0], ast.ID)
++                and node.args.exprs[0].name == 'fallthrough' and self.frames
++                and not self.frames[-1].loop):
++            return [env], []
+         if isinstance(node, ast.Compound):
+             prior = set(env)
+             states, values = self.sequence(node.block_items or [], env)
+@@ -518,6 +643,8 @@
+             if (isinstance(node.init, ast.FuncCall) and isinstance(node.init.name, ast.ID)
+                     and node.init.name.name == 'snprintf'):
+                 return self.format_declaration(node, env)
++            if self.effect_function(node.init) is not None:
++                return self.array_effect_declaration(node, env)
+             if isinstance(node.type, ast.ArrayDecl):
+                 self.declare_array(node, env)
+             else:
+@@ -538,6 +665,21 @@
+             env[node.expr.name] = self.value(value.kind, value.low + delta, value.high + delta, ub=True)
+             return [env], []
+         if isinstance(node, ast.Assignment):
++            if (node.op == '=' and isinstance(node.lvalue, ast.ArrayRef)
++                    and isinstance(node.lvalue.subscript, ast.UnaryOp)
++                    and node.lvalue.subscript.op in ('p++', 'p--')
++                    and isinstance(node.lvalue.subscript.expr, ast.ID)):
++                index = node.lvalue.subscript.expr
++                pending = [node.rvalue]
++                while pending:
++                    child = pending.pop()
++                    self.tick()
++                    if isinstance(child, ast.ID) and child.name == index.name:
++                        raise Unsupported('unsequenced index read and modification')
++                    pending.extend(part for _, part in child.children())
++                value = self.expr(node.rvalue, env)
++                self.assign(ast.ArrayRef(node.lvalue.name, index), value, env)
++                return self.statement(ast.UnaryOp(node.lvalue.subscript.op, index), env)
+             if node.op != '=':
+                 if not isinstance(node.lvalue, ast.ID) or node.op not in (
+                         '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='):
+@@ -549,7 +691,15 @@
+         if isinstance(node, ast.Return):
+             if node.expr is None:
+                 raise Unsupported('void return')
+-            return [], [self.expr(node.expr, env)]
++            value = self.expr(node.expr, env)
++            if self.stack:
++                kind = self.type_names(self.functions[self.stack[-1]].decl.type.type)
++                value = self.value(kind, value.low, value.high)
++            if self.return_effects is not None:
++                if len(self.return_effects) >= MAX_STATES:
++                    raise Unsupported('effect return capacity')
++                self.return_effects.append((value, dict(env)))
++            return [], [value]
+         if isinstance(node, ast.If):
+             condition = self.expr(node.cond, env)
+             states, values = [], []
+@@ -608,18 +758,29 @@
+             branches.append(case)
+         if defaults != 1:
+             raise Unsupported('incomplete switch or path capacity')
++        starts = list(range(len(branches)))
+         if self.exact:
+             if selector.low != selector.high:
+                 raise Unsupported('inexact switch selector')
+-            branches = [selected if selected is not None else default]
++            starts = [branches.index(selected if selected is not None else default)]
+         frame = Frame(loop=False)
+         self.frames.append(frame)
+         try:
+-            for case in branches:
+-                states, returned = self.sequence(case.stmts or [], dict(env))
+-                if states or not (returned or frame.breaks):
+-                    raise Unsupported('switch fallthrough')
+-                values.extend(returned)
++            for start in starts:
++                states = [dict(env)]
++                for case in branches[start:]:
++                    following = []
++                    for state in states:
++                        remaining, returned = self.sequence(case.stmts or [], state)
++                        following.extend(remaining)
++                        values.extend(returned)
++                    states = following
++                    if not states:
++                        break
++                    if len(states) > MAX_STATES:
++                        raise Unsupported('switch path capacity')
++                # Reaching the end without break is a valid switch exit.
++                frame.breaks.extend(states)
+         finally:
+             self.frames.pop()
+         if defaults != 1 or len(values) > MAX_STATES:
+@@ -695,6 +856,33 @@
+         concrete input in the entry state.
+         """
+         exits, returned = [], []
++        append_storage = False
++        pending = [body]
++        while pending:
++            child = pending.pop()
++            self.tick()
++            if (isinstance(child, self.ast.ArrayRef)
++                    and isinstance(child.subscript, self.ast.UnaryOp)
++                    and child.subscript.op in ('p++', 'p--')):
++                append_storage = True
++            pending.extend(part for _, part in child.children())
++        def collect(states):
++            if not states:
++                return []
++            if not append_storage:
++                return [self.merge_states(states)]
++            groups = {}
++            for item in states:
++                key = tuple(sorted((name, value if not isinstance(value, Array)
++                                    else (value.kind, tuple(c is not None for c in value.cells)))
++                                   for name, value in item.items()))
++                if key in groups:
++                    groups[key] = self.merge_states([groups[key], item])
++                else:
++                    groups[key] = item
++            if len(groups) > MAX_STATES:
++                raise Unsupported('initialized prefix path capacity')
++            return list(groups.values())
+         relational = (step is None and isinstance(cond, self.ast.BinaryOp)
+                       and cond.op in ('<', '<=', '>', '>=')
+                       and isinstance(cond.left, self.ast.ID)
+@@ -712,7 +900,7 @@
+                     if condition.low <= 0 <= condition.high:
+                         leaving = self.assume(cond, state, False)
+                         if leaving is not None:
+-                            exits = [self.merge_states(exits + [dict(leaving)])]
++                            exits = collect(exits + [dict(leaving)])
+                     if condition.low == condition.high == 0:
+                         continue
+                     if iteration == MAX_ITERATIONS:
+@@ -727,7 +915,7 @@
+                     following.extend(self.project(frame.continues, scope))
+                     frame.continues = []
+                     if frame.breaks:
+-                        exits = [self.merge_states(exits + self.project(frame.breaks, scope))]
++                        exits = collect(exits + self.project(frame.breaks, scope))
+                         frame.breaks = []
+                     for following_state in following:
+                         if step is None:
+@@ -740,12 +928,14 @@
+                 # budget permits; merging remains conservative at capacity.
+                 unique = {tuple(sorted(s.items())): s for s in next_frontier}
+                 frontier = list(unique.values())
+-                if not relational or len(frontier) > MAX_STATES:
++                if append_storage:
++                    frontier = collect(frontier)
++                elif not relational or len(frontier) > MAX_STATES:
+                     frontier = [self.merge_states(frontier)]
+         finally:
+             self.frames.pop()
+         exits.extend(self.project(frame.breaks, scope))
+-        return ([self.merge_states(exits)] if exits else []), returned
++        return collect(exits), returned
+ 
+     @staticmethod
+     def project(states, scope):
+@@ -824,11 +1014,15 @@
+             env[parameter.name] = self.value(parameter_kind, value.low, value.high)
+         self.stack.append(name)
+         saved_frames, self.frames = self.frames, []
++        saved_effects, self.return_effects = self.return_effects, None
++        saved_readonly, self.readonly_arrays = self.readonly_arrays, set()
+         try:
+             states, returned = self.sequence(function.body.block_items or [], env)
+         finally:
+             self.stack.pop()
+             self.frames = saved_frames
++            self.return_effects = saved_effects
++            self.readonly_arrays = saved_readonly
+         if states or not returned:
+             raise Unsupported('missing return path')
+         result = self.joined(returned)
+--- compare_all.py
++++ compare_all.py
+@@ -47,7 +47,7 @@
+         try:
+             value = proof.call(name, state.full_domain_arguments(proof, name))
+             record['return_bounds'] = [value.low, value.high]
+-            record['reached'] = sorted({called for called, _args in proof.cache} - {name})
++            record['reached'] = sorted(({called for called, _args in proof.cache} | proof.effect_reached) - {name})
+         except state.Unsupported as error:
+             record['blocker'] = str(error)
+         record['work'] = proof.work
+--- test_state_proof.py
++++ test_state_proof.py
+@@ -94,7 +94,7 @@
+     'int f(int x) { volatile int y=x; return y; }',
+     'int f(int x) { int y=0; {int y=x;} return y; }',
+     'int f(int x) { return unknown(x); }',
+-    'int f(int x) { switch(x) {case 0: x=1; default: return x;} }',
++    'int f(int x) { switch(x) {case 0: x=1; default: return x+1;} }',
+     'int f(int x) { for(int i=0;i<2;++i) {i=0;} return 0; }',
+     'int f(int x) { return f(x); }',
+ ])
+--- test_v6.py
++++ test_v6.py
+@@ -76,7 +76,7 @@
+ 
+ def test_heap_and_pointer_rows_remain_unsupported():
+     for prefix, name in (('4369d3d54566', 'f_10000001600'),
+-                         ('5b537015eb8f', 'f_5722'), ('53110f849158', 'f')):
++                         ('53110f849158', 'f')):
+         assert prove(evidence(prefix), name) is None
+ 
+ 
+@@ -146,7 +146,7 @@
+     'int v = ((x % 100) + 100) % 100; while (v >= 0) { v = v + 0; } return v;',
+     'for (int i = 0; i < 10; ++i) { i = 0; } return 0;',
+     'for (int i = 0; i < 10; ++i) { continue; return 1; } break;',
+-    'int v = 0; switch (x) { case 1: v = 1; case 2: v = 2; break; default: break; } return v;',
++    'int v = 2147483647; switch (x) { case 1: v = v+1; case 2: v = 2; break; default: break; } return v;',
+     'int v = 0; switch (x) { case 1: v = 1; break; } return v;',
+     'long v = 2147483648L; return (int)v;',
+     'long v = (long)x * 5000000000L; return (int)(v % 7);',
+@@ -232,7 +232,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 239
++    assert len(complete) == 241
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+--- /dev/null
++++ test_array_effects.py
+@@ -0,0 +1,96 @@
++import pytest
++from test_state_proof import prove
++from test_v6 import evidence
++from test_v6 import witness
++from src.verification import forced_edge_state as state
++
++def test_scalar_output_write_returns_to_caller():
++    code='static int h(int *p) {*p=7; return 0;} int f(int x) {int a; (void)h(&a); return a;}'
++    assert prove(code,'f')['return_bounds'] == [7,7]
++
++def test_scalar_output_cannot_substitute_unwritten_return_path():
++    code='static int h(int x,int *p) {if(x) *p=7; return 0;} int f(int x) {int a; (void)h(x,&a); return a;}'
++    assert prove(code,'f') is None
++
++def test_partial_prefix_cannot_support_longer_count():
++    code=evidence('5b537015eb8f')
++    assert 'return k;' in code
++    assert prove(code.replace('return k;','return k+1;'),'f_5722') is None
++    assert prove(code.replace('int digits[4];','int digits[2];'),'f_5722') is None
++
++def test_output_filter_and_fallthrough_recorded_row():
++    code=evidence('a67905e2259c')
++    assert prove(code,'f_10714')['return_bounds'] == [0,70]
++    assert prove(code.replace('f_10714','renamed'),'renamed') is not None
++    assert prove(code.replace('int kept[10];','int kept[1];'),'f_10714') is None
++    assert prove(code.replace('bonus + mag','bonus + 2147483647'),'f_10714') is None
++
++@pytest.mark.parametrize('call', ['h(a,a)','h(&x,&x)'])
++def test_duplicate_pointer_arguments_are_not_assumed_disjoint(call):
++    code='static int h(int *p,int *q) {*p=1; *q=2; return *p;} int f(int x) {int a[1]={0}; int n='+call+'; return n;}'
++    assert prove(code,'f') is None
++
++def test_const_pointer_writes_are_rejected():
++    code='static int h(const int *p) {p[0]=1; return 0;} int f(int x) {int a[1]={0}; int n=h(a); return n;}'
++    assert prove(code,'f') is None
++
++def test_transitive_const_write_cannot_escape_check():
++    code='static int h(int *p) {p[0]=7; return 0;} static int g(const int *p) {int n=h(p); return n;} int f(int x) {int a[1]={0}; int n=g(a); return a[0];}'
++    assert prove(code,'f') is None
++    # Reject discarded qualification even when abstract values happen to match.
++    assert prove(code.replace('p[0]=7','p[0]=0'),'f') is None
++
++def test_nested_readonly_parameter_preserves_const():
++    code='static int h(const int *p) {return p[0];} static int g(const int *p) {int n=h(p); return n;} int f(int x) {int a[1]={7}; int n=g(a); return n;}'
++    assert prove(code,'f')['return_bounds'] == [7,7]
++
++def test_effect_results_are_not_reused_as_pure_summaries():
++    code='static int h(int *p) {p[0]=p[0]+1; return p[0];} int f(int x) {int a[1]={0}; int n=h(a); int m=h(a); return a[0]+n+m;}'
++    assert prove(code,'f')['return_bounds'] == [5,5]
++
++def test_nested_pure_returns_do_not_pollute_effect_exit_states():
++    code='static int one(int x) {return 1;} static int h(int *p) {p[0]=one(0); return 2;} int f(int x) {int a[1]; int n=h(a); return n+a[0];}'
++    assert prove(code,'f')['return_bounds'] == [3,3]
++
++def test_return_conversion_precedes_path_join():
++    code='long f(int x) {if(x) return 1; return 2L;}'
++    assert prove(code,'f')['return_bounds'] == [1,2]
++
++def test_size_model_capacity_is_not_a_ub_witness():
++    with pytest.raises(state.Unsupported) as caught:
++        state.bounded('size_t',65536,65536,ub=True)
++    assert not isinstance(caught.value,state.Overflow)
++    assert witness('int f(int x) {size_t k=65535; k++; return 0;}','f') is None
++
++def test_switch_fallthrough_safe_and_unsafe_twins():
++    safe='int f(int x) {int v=0; switch(x) {case 1:v=1; case 2:v=2; break; default:break;} return v;}'
++    assert prove(safe,'f')['return_bounds'] == [0,2]
++    unsafe='int f(int x) {int v=2147483647; switch(x) {case 1:v++; case 2:return v; default:return 0;}}'
++    assert prove(unsafe,'f') is None
++    assert witness(unsafe,'f')['inputs'] == [1]
++
++def test_unselected_fallthrough_does_not_supply_false_witness():
++    code='int f(int x) {switch(x) {case 0:x=1; case 1:return x+1; default:return 0;}}'
++    assert witness(code,'f') is None
++
++def test_caller_sees_helper_write():
++    code = 'static int fill(int *p) {p[0]=7; return 1;} int f(int x) {int a[2]; int n=fill(a); return a[0];}'
++    assert prove(code,'f')['return_bounds'] == [7,7]
++
++@pytest.mark.parametrize('body', ['p[2]=7;', 'int *q=p; q[0]=7;', 'p[0]=2147483647; p[0]=p[0]+1;'])
++def test_bad_helper_cannot_rescue_caller(body):
++    code = 'static int fill(int *p) {'+body+'return 1;} int f(int x) {int a[2]; int n=fill(a); return a[0];}'
++    assert prove(code,'f') is None
++
++def test_duplicate_array_aliases_remain_unsupported():
++    code = 'static int fill(int *p,int *q) {p[0]=7; return q[0];} int f(int x) {int a[2]={0}; int n=fill(a,a); return n;}'
++    assert prove(code,'f') is None
++
++def test_postincrement_write_initializes_exact_cell():
++    assert prove('int f(int x) {int a[2]; int k=0; a[k++]=7; return a[0]+k;}','f')['return_bounds'] == [8,8]
++
++def test_unsequenced_postincrement_is_not_admitted():
++    assert prove('int f(int x) {int a[2]; int k=0; a[k++]=k; return a[0];}','f') is None
++
++def test_count_return_keeps_initialized_prefix():
++    assert prove(evidence('5b537015eb8f'),'f_5722') is not None

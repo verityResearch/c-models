@@ -1,0 +1,40 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -744,7 +744,7 @@
+     def declare_array(self, node, env):
+         ast = self.ast
+         if (node.quals or node.storage or node.funcspec or node.type.dim_quals
+-                or not isinstance(node.type.dim, ast.Constant)
++                or node.type.dim is None
+                 or not isinstance(node.type.type, ast.TypeDecl) or node.type.type.quals
+                 or not isinstance(node.type.type.type, (ast.IdentifierType,ast.Struct,ast.Enum))):
+             raise Unsupported('unsupported array declaration')
+@@ -1495,13 +1495,25 @@
+     return StateProof(functions,exact)
+ 
+ 
++def declared_domain(kind):
++    """The complete value range of one declared scalar type, or None."""
++    return UNSIGNED_LIMITS.get(kind, CHAR_LIMITS.get(kind, LIMITS.get(kind)))
++
++
+ def full_domain_arguments(proof, name):
+-    """Every declared integer parameter over its complete pinned type domain."""
++    """Every declared scalar parameter over its complete pinned type domain.
++
++    Any type whose declared range is finite and fully modelled qualifies, not
++    only int and long: an unsigned or character parameter has a complete domain
++    in exactly the same sense. A pointer parameter never does, because its
++    extent and validity come from outside the function.
++    """
+     parameters = proof.functions[name].decl.type.args.params
+     kinds = [proof.scalar_type(parameter) for parameter in parameters]
+-    if any(kind not in INTEGER_KINDS for kind in kinds):
++    domains = [declared_domain(kind) for kind in kinds]
++    if any(domain is None for domain in domains):
+         raise Unsupported('unsupported or duplicate parameter')
+-    return tuple(bounded(kind, *LIMITS[kind]) for kind in kinds)
++    return tuple(bounded(kind, *domain) for kind, domain in zip(kinds, domains))
+ 
+ 
+ def _prove_function_state(code, name):

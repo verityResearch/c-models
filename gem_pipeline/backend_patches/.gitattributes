@@ -1,0 +1,2 @@
+# A unified patch's empty context lines contain the required leading space.
+deepspeed-0.19.6-native-state.patch whitespace=-blank-at-eol

@@ -1,0 +1,207 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -948,6 +948,13 @@
+             for state in states:
+                 state.pop(name)
+             return states, values
++        if effect is not node:
++            # Discarding a value does not discard evaluation or its faults.
++            if (isinstance(effect,ast.FuncCall) and isinstance(effect.name,ast.ID)
++                    and effect.name.name=='free'):
++                return self.statement(effect,env)
++            self.expr(effect,env)
++            return [env],[]
+         if (isinstance(node, ast.FuncCall) and isinstance(node.name, ast.ID)
+                 and node.name.name == '__attribute__' and node.name.name not in self.functions
+                 and node.name.name not in env and node.args is not None
+@@ -1021,9 +1028,19 @@
+                 self.assign(ast.ArrayRef(node.lvalue.name, index), value, env)
+                 return self.statement(ast.UnaryOp(node.lvalue.subscript.op, index), env)
+             if node.op != '=':
+-                if not isinstance(node.lvalue, ast.ID) or node.op not in (
++                if not isinstance(node.lvalue, (ast.ID,ast.ArrayRef,ast.StructRef,ast.UnaryOp)) or node.op not in (
+                         '+=', '-=', '*=', '/=', '%=', '&=', '|=', '^=', '<<=', '>>='):
+                     raise Unsupported('unsupported compound assignment')
++                # Re-reading this address is valid only for a pure lvalue.
++                # Side-effecting indices and pointer updates remain unsupported.
++                pending=[node.lvalue]
++                while pending:
++                    child=pending.pop()
++                    self.tick()
++                    if (isinstance(child,(ast.Assignment,ast.FuncCall))
++                            or isinstance(child,ast.UnaryOp) and child.op in ('++','--','p++','p--')):
++                        raise Unsupported('side-effecting compound lvalue')
++                    pending.extend(part for _,part in child.children())
+                 node = ast.Assignment('=', node.lvalue, ast.BinaryOp(node.op[:-1], node.lvalue, node.rvalue))
+             value = self.expr(node.rvalue, env)
+             self.assign(node.lvalue, value, env)
+--- forced_edge_graph.py
++++ forced_edge_graph.py
+@@ -187,9 +187,11 @@
+             return
+         return super().assign(target,value,env)
+ 
+-    def invoke(self,call,env):
++    def invoke(self,call,env,*,value_required=True):
+         name=call.name.name
+         if name in env:raise s.Unsupported('shadowed graph callee')
++        if value_required and self.type_names(self.functions[name].decl.type.type)=='void':
++            raise s.Unsupported('void graph helper used as value')
+         args=[] if call.args is None else [self.expr(arg,env) for arg in call.args.exprs]
+         return self.execute(name,args,env[HEAP])
+ 
+@@ -241,8 +243,25 @@
+ 
+     def statement(self,node,env):
+         a=self.ast
++        if (isinstance(node,a.Cast) and isinstance(node.to_type.type,a.TypeDecl)
++                and isinstance(node.to_type.type.type,a.IdentifierType)
++                and node.to_type.type.type.names==['void']):
++            if isinstance(node.expr,a.FuncCall):return self.statement(node.expr,env)
++            self.expr(node.expr,env)
++            return [env],[]
+         if isinstance(node,a.Decl) and node.name in env:
+             raise s.Unsupported('shadowed graph declaration')
++        if (isinstance(node,a.Assignment) and node.op=='=' and isinstance(node.lvalue,a.ID)
++                and isinstance(node.rvalue,a.FuncCall) and isinstance(node.rvalue.name,a.ID)
++                and node.rvalue.name.name in self.functions):
++            # A full-expression assignment sequences the helper before the
++            # store. Keep each returned value paired with its own heap.
++            result=[]
++            for value,heap in self.invoke(node.rvalue,env):
++                state=dict(env);state[HEAP]=heap
++                self.assign(node.lvalue,value,state)
++                result.append(state)
++            return result,[]
+         effect=node.init if isinstance(node,a.Decl) else node
+         if isinstance(effect,a.FuncCall):
+             function=self.effect_function(effect)
+@@ -320,7 +339,7 @@
+                 objects=list(env[HEAP].objects);objects[ref.index]=None;env[HEAP]=Heap(tuple(objects))
+                 return [env],[]
+             if node.name.name in self.functions:
+-                return [{**env,HEAP:heap} for _,heap in self.invoke(node,env)],[]
++                return [{**env,HEAP:heap} for _,heap in self.invoke(node,env,value_required=False)],[]
+         if isinstance(node,a.Return):
+             typ=self.functions[self.stack[-1]].decl.type.type
+             kind=self.type_names(typ)
+--- test_v6.py
++++ test_v6.py
+@@ -231,7 +231,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 257
++    assert len(complete) == 258
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+--- /dev/null
++++ test_lvalue_effects.py
+@@ -0,0 +1,106 @@
++import pytest
++from test_state_proof import prove
++from test_v6 import evidence
++from test_graph_state import SAFE
++
++
++@pytest.mark.parametrize('operator,value,expected', [
++    ('+=',3,15),('-=',3,9),('*=',3,36),('/=',3,4),('%=',5,2),
++    ('&=',5,4),('|=',3,15),('^=',3,15),('<<=',2,48),('>>=',2,3),
++])
++@pytest.mark.parametrize('storage', ['array','record','graph'])
++def test_compound_storage_updates(operator,value,expected,storage):
++    if storage=='array':
++        code=f'int f(int x){{int a[2]={{12,7}};a[0]{operator}{value};return a[0];}}'
++    elif storage=='record':
++        code=f'int f(int x){{struct R{{int v;}};struct R r;r.v=12;r.v{operator}{value};return r.v;}}'
++    else:
++        code=SAFE.replace('p->v=7;',f'p->v=12;p->v{operator}{value};')
++    expected_bounds=[-1,expected] if storage=='graph' else [expected,expected]
++    assert prove(code,'f')['return_bounds']==expected_bounds
++
++
++@pytest.mark.parametrize('body', [
++    'int a[1];a[0]+=1;return a[0];',
++    'int a[1]={2147483647};a[0]+=1;return a[0];',
++    'int a[1]={1};a[1]+=1;return a[0];',
++    'int a[1]={1};a[0]/=0;return a[0];',
++    'int a[1]={1};a[0]<<=32;return a[0];',
++    'int a[1]={1};int i=0;a[i++]+=i;return a[0];',
++    'int a[2]={1,2};int i=0;a[i++]+=1;return a[0];',
++    'char a[1]={127};a[0]+=1;return a[0];',
++])
++def test_bad_or_side_effecting_compound_storage_declines(body):
++    assert prove('int f(int x){'+body+'}','f') is None
++
++
++def test_compound_update_preserves_nonselected_cells():
++    result=prove('int f(int x){int a[2]={10,20};a[(unsigned)x&1u]+=3;return a[0]+a[1];}','f')
++    assert result and result['return_bounds'][0]<=33<=result['return_bounds'][1]
++
++
++@pytest.mark.parametrize('update', ['p->v+=1;','p->v++;','++p->v;'])
++def test_const_graph_updates_decline(update):
++    code=SAFE.replace('int n=p->v;','const struct N *q=p;'+update.replace('p->','q->')+'int n=p->v;')
++    assert prove(code,'f') is None
++
++
++PUSH='''struct N{int v;struct N *next;};
++static struct N *push(struct N *head,int value){
++ struct N *p=malloc(sizeof *p);if(!p)return head;
++ p->v=value;p->next=head;return p;
++}
++static void clean(struct N *p){while(p){struct N *next=p->next;free(p);p=next;}}
++int f(int x){struct N *head=0;head=push(head,7);int result=0;
++ if(head)result=head->v;clean(head);return result;}
++'''
++
++
++def test_assigned_graph_helper_retains_heap_and_result_pair():
++    assert prove(PUSH,'f')['return_bounds']==[0,7]
++    code=PUSH.replace('head=push(head,7);','head=push(head,7);head=push(head,11);')
++    assert prove(code,'f')['return_bounds']==[0,11]
++
++
++def test_graph_assignment_can_receive_scalar_result_and_heap_effect():
++    code=SAFE.replace('int f(int x)', 'static int set(struct N *p){p->v=13;return 2;} int f(int x)')
++    code=code.replace('int n=p->v;', 'int n=0;n=set(p);n+=p->v;')
++    assert prove(code,'f')['return_bounds']==[-1,15]
++
++
++@pytest.mark.parametrize('old,new', [
++    ('p->v=value;',''),('clean(head);',''),
++    ('if(head)result=head->v;','result=head->v;'),
++    ('if(!p)return head;','if(!p)return 0;'),
++])
++def test_graph_assignment_preserves_lifetime_and_failure_paths(old,new):
++    code=PUSH.replace('head=push(head,7);','head=push(head,7);head=push(head,11);')
++    assert prove(code.replace(old,new),'f') is None
++
++
++def test_actual_compound_histogram_root():
++    assert prove(evidence('c7d7b90a41eb'),'f_65324') is not None
++
++
++@pytest.mark.parametrize('use', ['int n=set(p);','int n=0;n=set(p);','int n=set(p)+1;'])
++def test_void_graph_helpers_cannot_supply_values(use):
++    code=SAFE.replace('int f(int x)', 'static void set(struct N *p){p->v=13;} int f(int x)')
++    assert prove(code.replace('int n=p->v;',use),'f') is None
++
++
++def test_discarded_expressions_still_evaluate():
++    assert prove('int f(int x){(void)x;return 1;}','f')['return_bounds']==[1,1]
++    assert prove('int f(int x){(void)(x+1);return 1;}','f') is None
++    code=SAFE.replace('int f(int x)', 'static void set(struct N *p){p->v=13;} int f(int x)')
++    assert prove(code.replace('int n=p->v;','(void)set(p);int n=p->v;'),'f')['return_bounds']==[-1,13]
++    assert prove(SAFE.replace('int n=p->v;','(void)(x+1);int n=p->v;'),'f') is None
++    scalar='static int g(int x){return x%7;}int f(int x){(void)g(x);return 1;}'
++    assert prove(scalar,'f')['return_bounds']==[1,1]
++    assert prove(scalar.replace('x%7','x+1'),'f') is None
++
++
++def test_recovered_histogram_cannot_hide_overflow_or_cleanup_loss():
++    code=evidence('c7d7b90a41eb')
++    assert 'counts[p->kind] += 1;' in code
++    assert prove(code.replace('counts[p->kind] += 1;','counts[p->kind] += 2147483647;'),'f_65324') is None
++    assert prove(code.replace('free_list_65324(head);',';'),'f_65324') is None

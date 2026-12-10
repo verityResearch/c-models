@@ -1,0 +1,46 @@
+--- forced_edge_audit.py
++++ forced_edge_audit.py
+@@ -5013,6 +5013,7 @@
+     """
+     from .forced_edge_state import prove_function_state
+     if ((INT_MIN, INT_MAX) == (-(1 << 31), (1 << 31) - 1)
++            and (LONG_MIN, LONG_MAX) == (-(1 << 63), (1 << 63) - 1)
+             and prove_function_state(code, fn) is not None):
+         # Complete code-derived proof of this function and its reachable pure
+         # callees, for full int parameters; no individual gap is whitelisted.
+@@ -10140,6 +10141,7 @@
+     from .forced_edge_state import prove_function_state
+     parsed_root = _parse_sig(code, root_fn)
+     if ((INT_MIN, INT_MAX) == (-(1 << 31), (1 << 31) - 1)
++            and (LONG_MIN, LONG_MAX) == (-(1 << 63), (1 << 63) - 1)
+             and parsed_root is not None and parsed_root[1] == root_params):
+         proof = prove_function_state(code, root_fn)
+         if proof is not None:
+--- /dev/null
++++ test_platform_guard.py
+@@ -0,0 +1,25 @@
++from unittest.mock import patch
++import pytest
++from test_nested_bounds import draft
++from src.verification import forced_edge_state as state
++
++CODE='long f(int x){return (long)x+1;}'
++
++
++@pytest.mark.parametrize('entry',['local','reachable'])
++@pytest.mark.parametrize('int_bits,long_bits',[(32,32),(16,64),(64,64)])
++def test_non_lp64_model_never_uses_lp64_state_proof(entry,int_bits,long_bits):
++    with patch.multiple(draft,INT_MIN=-(2**(int_bits-1)),INT_MAX=2**(int_bits-1)-1,
++                        LONG_MIN=-(2**(long_bits-1)),LONG_MAX=2**(long_bits-1)-1):
++        with patch.object(state,'prove_function_state',side_effect=AssertionError('LP64 proof on another integer model')) as proof:
++            if entry=='local':draft._local_edge_profiles(CODE,'f',[('int','x')])
++            else:
++                result=draft._reachable_division_priorities(CODE,[('int','x')],'f')
++                assert getattr(result,'state_proof',None) is None
++            proof.assert_not_called()
++
++
++def test_lp64_shortcut_retains_full_input_proof():
++    with patch.multiple(draft,INT_MIN=-(2**31),INT_MAX=2**31-1,LONG_MIN=-(2**63),LONG_MAX=2**63-1):
++        result=draft._reachable_division_priorities(CODE,[('int','x')],'f')
++        assert result.state_proof['return_bounds']==[-2147483647,2147483648]

@@ -1,0 +1,280 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -42,6 +42,13 @@
+ class Array:
+     cells: tuple
+     kind: str = 'int'
++    heap: bool = False
++
++
++@dataclass(frozen=True)
++class PointerState:
++    kind: str
++    status: str
+ 
+ 
+ @dataclass(frozen=True)
+@@ -176,12 +183,53 @@
+             raise Unsupported('uninitialized or non-scalar read')
+         return value
+ 
++    def null_constant(self, node):
++        ast = self.ast
++        if isinstance(node, ast.Constant):
++            return node.type == 'int' and node.value == '0'
++        return (isinstance(node, ast.Cast) and isinstance(node.to_type.type, ast.PtrDecl)
++                and isinstance(node.to_type.type.type, ast.TypeDecl)
++                and isinstance(node.to_type.type.type.type, ast.IdentifierType)
++                and node.to_type.type.type.type.names == ['void']
++                and self.null_constant(node.expr))
++
++    def heap_declaration(self, node, env):
++        ast = self.ast
++        call = node.init
++        if (self.exact or node.quals or node.storage or node.funcspec or node.type.quals
++                or 'malloc' in env or 'malloc' in self.functions or call.args is None
++                or len(call.args.exprs) != 1):
++            raise Unsupported('unsupported allocation declaration')
++        kind = self.type_names(node.type.type)
++        if kind != 'int':
++            raise Unsupported('unsupported allocated element type')
++        typing = dict(env)
++        typing[node.name] = PointerState(kind, 'declared')
++        size = self.expr(call.args.exprs[0], typing)
++        if (size.low != size.high or size.low % 4 or not 4 <= size.low <= 4*MAX_ARRAY):
++            raise Unsupported('unproven allocation extent')
++        allocated, failed = dict(env), dict(env)
++        allocated[node.name] = Array((None,)*(size.low//4), kind, True)
++        failed[node.name] = PointerState(kind, 'null')
++        return [allocated, failed], []
++
+     def expr(self, node, env, depth=0):
+         self.tick()
+         if depth > 64:
+             raise Unsupported('expression capacity')
+         ast = self.ast
+         ev = lambda child: self.expr(child, env, depth + 1)
++        if isinstance(node, ast.BinaryOp) and node.op in ('==', '!='):
++            for pointer, null in ((node.left,node.right),(node.right,node.left)):
++                if isinstance(pointer, ast.ID) and self.null_constant(null):
++                    value = env.get(pointer.name)
++                    if isinstance(value, PointerState) and value.status == 'null':
++                        result = node.op == '=='
++                    elif isinstance(value, Array) and value.heap:
++                        result = node.op == '!='
++                    else:
++                        continue
++                    return self.value('int', int(result), int(result))
+         if isinstance(node, ast.ID):
+             return self.read(node.name, env)
+         if isinstance(node, ast.Constant):
+@@ -203,7 +251,7 @@
+             return self.expr(ast.ArrayRef(node.expr, ast.Constant('int','0')), env, depth + 1)
+         if isinstance(node, ast.Cast):
+             kind = self.type_names(node.to_type.type)
+-            if kind not in INTEGER_KINDS:
++            if kind not in (*INTEGER_KINDS, 'size_t'):
+                 raise Unsupported('unsupported cast')
+             value = ev(node.expr)
+             # Narrowing outside the target is implementation-defined, not
+@@ -227,6 +275,18 @@
+             arguments = () if node.args is None else tuple(ev(arg) for arg in node.args.exprs)
+             return self.call(node.name.name, arguments)
+         if isinstance(node, ast.UnaryOp) and node.op == 'sizeof':
++            if isinstance(node.expr, ast.Typename):
++                kind = self.type_names(node.expr.type)
++                size = {'int':4,'long':8,'size_t':8}.get(kind)
++                if size:
++                    return self.value('size_t',size,size)
++            if (isinstance(node.expr, ast.UnaryOp) and node.expr.op == '*'
++                    and isinstance(node.expr.expr, ast.ID)):
++                value = env.get(node.expr.expr.name)
++                if isinstance(value, PointerState) or isinstance(value, Array) and value.heap:
++                    size = {'int':4,'long':8}.get(value.kind)
++                    if size:
++                        return self.value('size_t',size,size)
+             if isinstance(node.expr, ast.ID):
+                 array = env.get(node.expr.name)
+                 if isinstance(array, Array) and array.kind == 'char':
+@@ -515,7 +575,7 @@
+                 # cannot overwrite all possible old cells with one value.
+                 if low == high: cells[index] = value
+                 elif cells[index] is not None: cells[index] = self.joined([cells[index], value])
+-            env[lvalue.name.name] = Array(tuple(cells), kind)
++            env[lvalue.name.name] = Array(tuple(cells), kind, env[lvalue.name.name].heap)
+         else:
+             raise Unsupported('nonlocal or indirect assignment')
+ 
+@@ -562,7 +622,9 @@
+                         or storage.kind != kind or actual.name in bindings.values()):
+                     raise Unsupported('unsupported or aliased array parameter')
+                 bindings[parameter.name] = actual.name
+-                local[parameter.name] = storage
++                # Array parameters borrow storage; freeing through a borrowed
++                # pointer is outside this restricted effect contract.
++                local[parameter.name] = Array(storage.cells, storage.kind)
+                 if actual.name in self.readonly_arrays and not parameter.type.type.quals:
+                     raise Unsupported('discarded const effect parameter')
+                 if parameter.type.type.quals:
+@@ -599,7 +661,7 @@
+                     raise Unsupported('escaped effect storage')
+                 if caller in self.readonly_arrays and array != env[caller]:
+                     raise Unsupported('write through transitive const parameter')
+-                state[caller] = (array if isinstance(original, Array)
++                state[caller] = (Array(array.cells,array.kind,original.heap) if isinstance(original, Array)
+                                  else array.cells[0] if array.cells[0] is not None else Uninit('int'))
+             output.append(state)
+         self.effect_reached.add(name)
+@@ -609,6 +671,19 @@
+         self.tick()
+         ast = self.ast
+         effect = node
++        if (isinstance(node, ast.FuncCall) and isinstance(node.name, ast.ID)
++                and node.name.name == 'free'):
++            if ('free' in env or 'free' in self.functions or node.args is None
++                    or len(node.args.exprs) != 1 or not isinstance(node.args.exprs[0], ast.ID)):
++                raise Unsupported('unsupported deallocation')
++            name = node.args.exprs[0].name
++            value = env.get(name)
++            if isinstance(value, PointerState) and value.status == 'null':
++                return [env], []
++            if not isinstance(value, Array) or not value.heap:
++                raise Unsupported('invalid free or unsupported borrowed deallocation')
++            env[name] = PointerState(value.kind,'freed')
++            return [env], []
+         if (isinstance(node, ast.Cast) and isinstance(node.to_type.type, ast.TypeDecl)
+                 and isinstance(node.to_type.type.type, ast.IdentifierType)
+                 and node.to_type.type.type.names == ['void']):
+@@ -636,10 +711,16 @@
+         if isinstance(node, ast.Compound):
+             prior = set(env)
+             states, values = self.sequence(node.block_items or [], env)
++            if any(isinstance(value,Array) and value.heap for state in states
++                   for name,value in state.items() if name not in prior):
++                raise Unsupported('allocated storage escapes block without cleanup')
+             return [{name: value for name, value in state.items() if name in prior} for state in states], values
+         if isinstance(node, ast.Decl):
+             if node.name in env:
+                 raise Unsupported('shadowed declaration')
++            if (isinstance(node.type,ast.PtrDecl) and isinstance(node.init,ast.FuncCall)
++                    and isinstance(node.init.name,ast.ID) and node.init.name.name == 'malloc'):
++                return self.heap_declaration(node,env)
+             if (isinstance(node.init, ast.FuncCall) and isinstance(node.init.name, ast.ID)
+                     and node.init.name.name == 'snprintf'):
+                 return self.format_declaration(node, env)
+@@ -689,6 +770,8 @@
+             self.assign(node.lvalue, value, env)
+             return [env], []
+         if isinstance(node, ast.Return):
++            if any(isinstance(value,Array) and value.heap for value in env.values()):
++                raise Unsupported('allocated storage returned without cleanup')
+             if node.expr is None:
+                 raise Unsupported('void return')
+             value = self.expr(node.expr, env)
+@@ -803,9 +886,11 @@
+                 # Assigned on some paths only: still indeterminate afterwards.
+                 merged[name] = Uninit(values[0].kind)
+             elif (all(isinstance(v, Array) for v in values)
+-                  and len({(v.kind, len(v.cells)) for v in values}) == 1):
++                  and len({(v.kind, v.heap, len(v.cells)) for v in values}) == 1):
+                 merged[name] = Array(tuple(None if any(x is None for x in cells) else self.joined(cells)
+-                                          for cells in zip(*(v.cells for v in values))), values[0].kind)
++                                          for cells in zip(*(v.cells for v in values))), values[0].kind, values[0].heap)
++            elif all(isinstance(v,PointerState) and v==values[0] for v in values):
++                merged[name] = values[0]
+             else:
+                 raise Unsupported('incompatible storage join')
+         return merged
+--- test_v6.py
++++ test_v6.py
+@@ -74,9 +74,8 @@
+         assert prove(code.replace(update, f'lo_{suffix} = lo_{suffix}'), name) is None
+ 
+ 
+-def test_heap_and_pointer_rows_remain_unsupported():
+-    for prefix, name in (('4369d3d54566', 'f_10000001600'),
+-                         ('53110f849158', 'f')):
++def test_unconstrained_pointer_root_remains_unsupported():
++    for prefix, name in (('53110f849158', 'f'),):
+         assert prove(evidence(prefix), name) is None
+ 
+ 
+@@ -232,7 +231,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 241
++    assert len(complete) == 244
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+--- /dev/null
++++ test_heap_state.py
+@@ -0,0 +1,67 @@
++import pytest
++from test_state_proof import prove
++from test_v6 import evidence
++
++SAFE='int f(int x) {int *p=malloc(2*sizeof *p); if(p==((void*)0)) return -1; p[0]=7; int y=p[0]; free(p); return y;}'
++
++def test_success_and_failure_allocation_paths():
++    assert prove(SAFE,'f')['return_bounds'] == [-1,7]
++
++@pytest.mark.parametrize('old,new',[
++('if(p==((void*)0)) return -1;',''),
++('p[0]=7;',''),
++('int y=p[0];','int y=p[2];'),
++('free(p);','free(p); free(p);'),
++('return y;','return p[0];'),
++('free(p);',''),
++('2*sizeof *p','65535*sizeof *p'),
++('2*sizeof *p','0'),
++('int y=p[0];','int *q=p; int y=q[0];'),
++])
++def test_bad_heap_twins_are_not_proved(old,new):
++    assert old in SAFE
++    assert prove(SAFE.replace(old,new),'f') is None
++
++def test_free_null_is_safe():
++    assert prove(SAFE.replace('return -1;','{free(p);return -1;}'),'f') is not None
++
++def test_free_automatic_storage_is_not_safe():
++    assert prove('int f(int x) {int a[2]={0}; free(a); return 0;}','f') is None
++
++def test_shadowed_allocator_cannot_supply_heap_contract():
++    assert prove('int malloc(int n) {return n;}\n'+SAFE,'f') is None
++
++@pytest.mark.parametrize('prefix,name',[
++('4369d3d54566','f_10000001600'),('52dd0a2a79ea','f_45656'),('712108d66dcd','f_29146')])
++def test_recorded_heap_buffers(prefix,name):
++    assert prove(evidence(prefix),name) is not None
++
++def test_borrowed_write_preserves_caller_allocation_ownership():
++    code='static int h(int *p) {p[0]=7;return 1;} int f(int x) {int *p=malloc(sizeof *p);if(p==0)return -1;int n=h(p);int v=p[0];free(p);return v;}'
++    assert prove(code,'f')['return_bounds'] == [-1,7]
++    assert prove(code.replace('free(p);',''),'f') is None
++
++def test_borrowed_free_needs_stronger_effect_contract():
++    code='static int h(int *p) {free(p);return 1;} int f(int x) {int *p=malloc(sizeof *p);if(p==0)return -1;int n=h(p);free(p);return n;}'
++    assert prove(code,'f') is None
++
++def test_block_scope_leak_does_not_disappear():
++    code='int f(int x) {{int *p=malloc(sizeof *p);if(p==0)return -1;p[0]=1;}return 0;}'
++    assert prove(code,'f') is None
++    assert prove(code.replace('p[0]=1;','p[0]=1;free(p);'),'f') is not None
++
++def test_unknown_size_and_partial_element_allocations_decline():
++    assert prove(SAFE.replace('2*sizeof *p','x'),'f') is None
++    assert prove(SAFE.replace('2*sizeof *p','7'),'f') is None
++
++def test_wrong_deallocator_symbol_cannot_end_lifetime():
++    assert prove('int free(int n) {return n;}\n'+SAFE,'f') is None
++
++def test_negative_size_t_conversion_does_not_silently_wrap():
++    assert prove(SAFE.replace('2*sizeof *p','(size_t)-1'),'f') is None
++
++def test_allocation_path_budget_is_enforced():
++    from unittest.mock import patch
++    from src.verification import forced_edge_state as state
++    with patch.object(state,'MAX_STATES',1):
++        assert prove(SAFE,'f') is None

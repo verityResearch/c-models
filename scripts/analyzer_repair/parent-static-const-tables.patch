@@ -1,0 +1,107 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -892,15 +892,27 @@
+ 
+     def declare_array(self, node, env):
+         ast = self.ast
+-        if (node.quals or node.storage or node.funcspec or node.type.dim_quals
++        # A block-scope `static const` array is a constant table. Its storage
++        # outlives the call, but const means the value cannot change between
++        # calls, so modelling it fresh each time is exact. A static that is NOT
++        # const would carry mutations across calls and is still refused.
++        constant_table = (node.storage == ['static']
++                          and ('const' in (node.quals or [])
++                               or 'const' in (node.type.type.quals or [])))
++        if (node.funcspec or node.type.dim_quals
+                 or node.type.dim is None
+-                or not isinstance(node.type.type, ast.TypeDecl) or node.type.type.quals
++                or (node.quals and not constant_table)
++                or (node.storage and not constant_table)
++                or not isinstance(node.type.type, ast.TypeDecl)
++                or (node.type.type.quals and not constant_table)
+                 or not isinstance(node.type.type.type, (ast.IdentifierType,ast.Struct,ast.Enum))):
+             raise Unsupported('unsupported array declaration')
+         kind = ('char' if isinstance(node.type.type.type,ast.IdentifierType)
+                 and node.type.type.type.names == ['char'] else self.type_names(node.type.type))
+         if kind not in (*NUMERIC_KINDS,'char') and not kind.startswith('record:'):
+             raise Unsupported('unsupported array element')
++        if constant_table:
++            self.readonly_arrays.add(node.name)
+         extent = self.expr(node.type.dim, env)
+         if extent.low != extent.high or not 1 <= extent.low <= MAX_ARRAY:
+             raise Unsupported('array capacity or nonconstant extent')
+--- /dev/null
++++ test_static_tables.py
+@@ -0,0 +1,72 @@
++"""Twins for block-scope static const tables (plan, array declarations).
++
++A block-scope `static const` array is a constant table. Its storage outlives the
++call, but const means the value cannot change between calls, so modelling it
++fresh on each entry is exact. A static that is not const would carry mutations
++across calls and must stay refused.
++"""
++import pytest
++
++from test_nested_bounds import HERE  # noqa: F401
++from src.verification import forced_edge_state as state
++
++
++def prove(code, name='f'):
++    functions = state.parsed_functions(code)
++    proof = state.make_proof(functions)
++    with state._RecursionLimit():
++        return proof.call(name, state.full_domain_arguments(proof, name))
++
++
++def bounds(code, name='f'):
++    value = prove(code, name)
++    return (value.low, value.high)
++
++
++def test_constant_table_is_read():
++    assert bounds('int f(int s){ static const int t[3] = {4,5,6}; return t[1]; }') == (5, 5)
++
++
++def test_constant_character_table_is_read():
++    code = 'int f(int s){ static const char a[4] = {65,66,67,0}; return a[2]; }'
++    assert bounds(code) == (67, 67)
++
++
++def test_constant_table_indexed_by_a_proven_range():
++    code = ('int f(int s){ static const int t[4] = {1,2,3,4}; int acc = 0;'
++            ' for (int i = 0; i < 4; ++i) acc = acc + t[i]; return acc; }')
++    assert bounds(code) == (10, 10)
++
++
++def test_write_to_a_constant_table_declines():
++    code = 'int f(int s){ static const int t[3] = {4,5,6}; t[0] = 9; return t[0]; }'
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_static_without_const_declines():
++    # A mutable static carries its value between calls, which this model does
++    # not track, so it must stay refused.
++    code = 'int f(int s){ static int t[3] = {4,5,6}; return t[1]; }'
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_index_past_a_constant_table_declines():
++    code = 'int f(int s){ static const int t[3] = {4,5,6}; return t[3]; }'
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_unproven_index_into_a_constant_table_declines():
++    code = 'int f(int s){ static const int t[3] = {4,5,6}; return t[s]; }'
++    with pytest.raises(state.Unsupported):
++        prove(code)
++
++
++def test_constant_table_without_an_initializer_abstains_conservatively():
++    # C zero-initializes a static, so t[2] is 0. This model does not fill those
++    # cells and therefore declines instead: incomplete, not unsound.
++    code = 'int f(int s){ static const int t[3]; return t[2]; }'
++    with pytest.raises(state.Unsupported):
++        prove(code)

@@ -1,0 +1,257 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -258,6 +258,8 @@
+                 or not isinstance(typ.type, ast.IdentifierType)):
+             raise Unsupported('unsupported type')
+         names = typ.type.names
++        if names == ['void']:
++            return 'void'
+         if len(names)==1 and names[0] in getattr(self.functions,'aliases',{}):
+             return self.functions.aliases[names[0]]
+         if names == ['int']:
+@@ -746,7 +748,7 @@
+             return function
+         return None
+ 
+-    def array_effect_declaration(self, node, env):
++    def array_effect_declaration(self, node, env, discard=False):
+         """Execute a direct helper on disjoint caller arrays, retaining exits.
+ 
+         No pointer identity, offset, escape, recursive effect summary, or aliases
+@@ -793,6 +795,8 @@
+         if self.summary_attempts > MAX_SUMMARIES:
+             raise Unsupported('summary capacity')
+         result_kind = self.type_names(function.decl.type.type)
++        if result_kind=='void' and not discard:
++            raise Unsupported('void helper used as value')
+         target_kind = self.scalar_type(node)
+         saved = self.frames, self.return_effects, self.readonly_arrays
+         self.frames, self.return_effects, self.readonly_arrays = [], [], readonly
+@@ -803,11 +807,17 @@
+         finally:
+             self.stack.pop()
+             self.frames, self.return_effects, self.readonly_arrays = saved
++        if result_kind=='void':
++            if any(isinstance(v,Array) and v.heap for st in states for v in st.values()):
++                raise Unsupported('allocated effect storage left live')
++            effects.extend((self.value('int',0,0),st) for st in states)
++            states=[]
++            returned=[self.value('int',0,0)] if effects else []
+         if states or not returned or not effects or len(effects) > MAX_STATES:
+             raise Unsupported('incomplete or excessive effect return paths')
+         output = []
+         for value, exit_state in effects:
+-            converted = self.value(result_kind, value.low, value.high)
++            converted = self.value('int' if result_kind=='void' else result_kind, value.low, value.high)
+             state = dict(env)
+             state[node.name] = self.value(target_kind, converted.low, converted.high)
+             for parameter, caller in bindings.items():
+@@ -851,10 +861,11 @@
+             while name in env:
+                 name += '_'
+             kind = self.type_names(function.decl.type.type)
++            if kind=='void':kind='int'
+             declaration = ast.Decl(name, [], None, [], [],
+                                    ast.TypeDecl(name, [], None, ast.IdentifierType([kind])),
+                                    effect, None)
+-            states, values = self.array_effect_declaration(declaration, env)
++            states, values = self.array_effect_declaration(declaration, env, discard=True)
+             for state in states:
+                 state.pop(name)
+             return states, values
+@@ -943,12 +954,16 @@
+         if isinstance(node, ast.Return):
+             if any(isinstance(value,Array) and value.heap for value in env.values()):
+                 raise Unsupported('allocated storage returned without cleanup')
++            kind = self.type_names(self.functions[self.stack[-1]].decl.type.type) if self.stack else None
+             if node.expr is None:
+-                raise Unsupported('void return')
+-            value = self.expr(node.expr, env)
++                if kind!='void' or self.return_effects is None:
++                    raise Unsupported('void return outside effect helper')
++                value=self.value('int',0,0)
++            else:
++                if kind=='void':raise Unsupported('value returned from void helper')
++                value = self.expr(node.expr, env)
+             if self.stack:
+-                kind = self.type_names(self.functions[self.stack[-1]].decl.type.type)
+-                value = self.value(kind, value.low, value.high)
++                value = self.value('int' if kind=='void' else kind, value.low, value.high)
+             if self.return_effects is not None:
+                 if len(self.return_effects) >= MAX_STATES:
+                     raise Unsupported('effect return capacity')
+--- forced_edge_graph.py
++++ forced_edge_graph.py
+@@ -243,6 +243,29 @@
+         a=self.ast
+         if isinstance(node,a.Decl) and node.name in env:
+             raise s.Unsupported('shadowed graph declaration')
++        effect=node.init if isinstance(node,a.Decl) else node
++        if isinstance(effect,a.FuncCall):
++            function=self.effect_function(effect)
++            if function is not None:
++                pointers=[p.type for p in function.decl.type.args.params if isinstance(p.type,a.PtrDecl)]
++                if all(self.type_names(typ.type)=='int' for typ in pointers):
++                    # Reuse the qualified disjoint-array effect interpreter.
++                    # Its local frame contains only borrowed numeric storage;
++                    # caller heap state passes through unchanged, not forgotten.
++                    delegate=s.StateProof(self.functions,self.exact)
++                    delegate.work=self.work
++                    delegate.summary_attempts=self.summary_attempts
++                    delegate.stack=list(self.stack)
++                    delegate.readonly_arrays=set(self.readonly_arrays)
++                    try:
++                        outcomes=(delegate.array_effect_declaration(node,env) if isinstance(node,a.Decl)
++                                  else delegate.statement(node,env))
++                    finally:
++                        self.work=delegate.work
++                        self.summary_attempts=delegate.summary_attempts
++                        self.effect_reached.update(delegate.effect_reached)
++                        self.effect_reached.update(name for name,_args in delegate.cache)
++                    return outcomes
+         if isinstance(node,a.Decl) and isinstance(node.type,a.PtrDecl):
+             if node.name in env:raise s.Unsupported('shadowed graph declaration')
+             kind=self.scalar_type(node)
+--- test_v5.py
++++ test_v5.py
+@@ -72,8 +72,14 @@
+             assert prove(code, 'f_523027') is None
+ 
+ 
+-def test_recursive_heap_row_still_explicitly_unsupported():
+-    assert prove(recorded('f744c86f0a49'), 'f_74810') is None
++def test_recursive_heap_row_recovers_without_allowing_uninitialized_digits():
++    code=recorded('f744c86f0a49')
++    assert prove(code,'f_74810') is not None
++    write='buf[k++] = v % 10;'
++    assert write in code
++    # No write and no increment means no uninitialized cell is consumed.
++    assert prove(code.replace(write,''),'f_74810')['return_bounds']==[-1,0]
++    assert prove(code.replace(write,'++k;'),'f_74810') is None
+ 
+ 
+ @pytest.mark.parametrize('mode', ['clear', 'incomplete', 'ub'])
+--- test_v6.py
++++ test_v6.py
+@@ -231,7 +231,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 255
++    assert len(complete) == 256
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+@@ -248,6 +248,7 @@
+         'f434c878d037',
+         '43613a59c999', '664b5ef4740a', '90f557bef83e', '9f7ec881a87f',
+         'a3f692afbcf8', 'cc6106c6c2b7', 'edd277174eb7', 'f053fc488d13',
++        '0489b1ffc4ec',
+     } <= keys
+ 
+ 
+--- /dev/null
++++ test_graph_borrow.py
+@@ -0,0 +1,91 @@
++import pytest
++from unittest.mock import patch
++from test_graph_state import SAFE
++from test_state_proof import prove
++from test_v6 import evidence
++from src.verification import forced_edge_state as state
++
++
++def with_helper(helper,invocation):
++    return SAFE.replace('int f(int x)',helper+' int f(int x)').replace('int n=p->v;',invocation)
++
++
++def test_array_outputs_and_heap_state_are_both_retained():
++    code=with_helper('static int fill(int *a){a[0]=11;return 1;}',
++                     'int a[1];int k=fill(a);int n=a[0]+p->v+k;')
++    assert prove(code,'f')['return_bounds']==[-1,19]
++
++
++def test_scalar_out_pointer_retains_callers_value():
++    code=with_helper('static int fill(int *a){*a=11;return 1;}',
++                     'int a;int k=fill(&a);int n=a+p->v+k;')
++    assert prove(code,'f')['return_bounds']==[-1,19]
++
++
++@pytest.mark.parametrize('helper,invocation', [
++    ('static int fill(int *a){a[1]=11;return 1;}', 'int a[1];int k=fill(a);int n=k;'),
++    ('static int fill(int *a){return 1;}', 'int a[1];int k=fill(a);int n=a[0]+k;'),
++    ('static int fill(int *a){free(a);return 1;}', 'int a[1];int k=fill(a);int n=k;'),
++    ('static int fill(const int *a){a[0]=11;return 1;}', 'int a[1]={0};int k=fill(a);int n=k;'),
++    ('static int fill(int *a,int *b){a[0]=11;return b[0];}', 'int a[1]={0};int n=fill(a,a);'),
++    ('static int fill(int *a,int x){a[0]=x+1;return 1;}', 'int a[1];int k=fill(a,x);int n=k;'),
++])
++def test_bad_array_helpers_do_not_gain_graph_proofs(helper,invocation):
++    assert prove(with_helper(helper,invocation),'f') is None
++
++
++def test_borrowed_effect_cannot_hide_unfreed_graph():
++    code=with_helper('static int fill(int *a){a[0]=11;return 1;}',
++                     'int a[1];int k=fill(a);int n=a[0]+p->v+k;')
++    assert prove(code.replace('free(p);',''),'f') is None
++
++
++def test_borrowed_effects_charge_shared_work_budget():
++    code=with_helper('static int fill(int *a){a[0]=11;return 1;}',
++                     'int a[1];int k=fill(a);int n=a[0]+p->v+k;')
++    with patch.object(state,'MAX_WORK',25):
++        assert prove(code,'f') is None
++    first=prove(code,'f')
++    twice=code.replace('int n=a[0]+p->v+k;', 'int z=fill(a);int n=a[0]+p->v+k+z;')
++    assert prove(twice,'f')['work']>first['work']
++    with patch.object(state,'MAX_WORK',first['work']):
++        assert prove(twice,'f') is None
++
++
++@pytest.mark.parametrize('key,name', [('1bf8095b297f','f_74810')])
++def test_original_array_helper_graph_roots(key,name):
++    assert prove(evidence(key),name) is not None
++
++
++@pytest.mark.parametrize('body', ['a[0]=11;', 'a[0]=11;return;'])
++def test_void_effect_helper_retains_writes(body):
++    code=with_helper('static void fill(int *a){'+body+'}',
++                     'int a[1];fill(a);int n=a[0]+p->v;')
++    assert prove(code,'f')['return_bounds']==[-1,18]
++
++
++@pytest.mark.parametrize('body', [
++    'return;', 'a[1]=11;', 'free(a);', 'a[0]=11;return 2;',
++    'int *p=malloc(sizeof(int));if(p==0)return;a[0]=11;',
++])
++def test_bad_void_effects_are_not_accepted(body):
++    code=with_helper('static void fill(int *a){'+body+'}',
++                     'int a[1];fill(a);int n=a[0]+p->v;')
++    assert prove(code,'f') is None
++
++
++def test_void_result_cannot_be_assigned():
++    code=with_helper('static void fill(int *a){a[0]=11;}',
++                     'int a[1];int n=fill(a);')
++    assert prove(code,'f') is None
++
++
++def test_plain_array_engine_also_handles_void_effect():
++    code='static void fill(int *a){a[0]=11;return;}int f(int x){int a[1];fill(a);return a[0];}'
++    assert prove(code,'f')['return_bounds']==[11,11]
++
++
++def test_mixed_pointer_builder_remains_unproved():
++    # Void array helpers now work, but mixed array/pointer-to-pointer effects
++    # and the 72-cell heap DP buffer are separate remaining obligations.
++    assert prove(evidence('70f7eab0fcf9'),'f_92571') is None
+--- gap_ledger.py
++++ gap_ledger.py
+@@ -24,7 +24,7 @@
+     'unsupported scalar type':
+         'type outside modeled signed scalar and checked unsigned-conversion subset',
+     'uninitialized or non-scalar read':
+-        'indeterminate scalar or storage read outside the selected engine contract; linked-heap helper array borrowing remains unsupported',
++        'indeterminate scalar or storage read outside the selected engine contract; mixed numeric-array and pointer-to-pointer effects remain unsupported',
+     'array index not proven in bounds':
+         'binary-search midpoint needs a relational (lo <= hi) domain; intervals cannot bound it',
+     'unsupported operator or divisor':

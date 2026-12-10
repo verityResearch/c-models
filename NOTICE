@@ -1,0 +1,16 @@
+c-models
+Copyright 2026 Tony Houston
+
+Licensed under the MIT License (see LICENSE).
+
+Third-party material, each under its own licence:
+
+- scripts/vendor/transformers/ : from Hugging Face Transformers, Apache-2.0
+  (scripts/vendor/transformers/LICENSE).
+- scripts/vendor/llama_cpp_b10950_lora_reorder/lora_reorder.patch : patch against
+  llama.cpp b10950, MIT (LICENSE.llama.cpp in the same directory).
+- gem_pipeline/backend_patches/*.patch : patch against DeepSpeed, Apache-2.0
+  (gem_pipeline/backend_patches/LICENSE.deepspeed).
+- scripts/external_strict_c_outcome_translations.py and the scripts that use it: tasks translated
+  into C from OpenAI's HumanEval (https://github.com/openai/human-eval), MIT
+  (docs/reports/external_strict_c_benchmark_20260818/HUMANEVAL_LICENSE.md).

@@ -1,0 +1,40 @@
+{
+  "schema_version": 1,
+  "status": "retained_image_candidate",
+  "archive": {
+    "filename": "cmodels-strict-c-verifier-7f3b7743.tar.zst",
+    "bytes": 134102149,
+    "sha256": "a6460538997ab2cf47e462cdcc28d401da9363993f738b6fac836637492d5360"
+  },
+  "oci_manifest": {
+    "mediaType": "application/vnd.oci.image.manifest.v1+json",
+    "digest": "sha256:7f3b7743ecfe5b5ccdc1c7490ddc40b3547f7a230d5a3ad5e68a7f53c6ed79db",
+    "size": 752
+  },
+  "config": {
+    "mediaType": "application/vnd.oci.image.config.v1+json",
+    "digest": "sha256:3f98f6c29693fdb4925db6a77059e0154697d6f25788bac8fc0ea741d31e1a89",
+    "size": 1530
+  },
+  "os": "linux",
+  "architecture": "amd64",
+  "requires_containerd_image_store": true,
+  "layers": [
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:ca2678b20700c15185707964d9211b1a6406196114bf675f568b6025d37b3888",
+      "size": 29735601,
+      "diff_id": "sha256:f103cd120fdd6cbc7f3d0e1d5bfb3e16290c32ead7b822d15c34460ecdf64b29",
+      "uncompressed_bytes": 80655872
+    },
+    {
+      "mediaType": "application/vnd.oci.image.layer.v1.tar+gzip",
+      "digest": "sha256:dc9e0eedf82a3d320722186d585555f296d93c2cfc3a6e47afd4f95edbad11f1",
+      "size": 105288086,
+      "diff_id": "sha256:ad15804fda5665c81aa6f70d88568dc6f90ab8f2067380dd694725ef565d7996",
+      "uncompressed_bytes": 308388864
+    }
+  ],
+  "native_acceptance": false,
+  "license_clearance": false
+}

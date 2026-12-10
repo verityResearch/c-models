@@ -1,0 +1,373 @@
+--- forced_edge_state.py
++++ forced_edge_state.py
+@@ -56,13 +56,26 @@
+     kind: str
+ 
+ 
++@dataclass(frozen=True)
++class Record:
++    kind: str
++    fields: tuple
++
++
++class FunctionTable(dict):
++    def __init__(self):
++        super().__init__()
++        self.records = {}
++
++
+ INTEGER_KINDS = ('int', 'long')
++UNSIGNED_LIMITS = {'unsigned long':(0,2**64-1), 'unsigned long long':(0,2**64-1)}
+ 
+ 
+ def bounded(kind, low, high, *, ub=False):
+     # The pinned Linux size_t carrier stays in a bounded nonwrapping subset.
+     # Exceeding that modeling limit is not evidence of undefined behavior.
+-    limits = (0, 65535) if kind == 'size_t' else LIMITS.get(kind)
++    limits = (0, 65535) if kind == 'size_t' else UNSIGNED_LIMITS.get(kind,LIMITS.get(kind))
+     if limits is None or low > high:
+         raise Unsupported('intermediate or conversion outside proven type')
+     if not limits[0] <= low <= high <= limits[1]:
+@@ -73,6 +86,16 @@
+ 
+ 
+ def join(values):
++    if values and all(isinstance(v, Record) and v.kind == values[0].kind for v in values):
++        fields = []
++        for index, (name, _) in enumerate(values[0].fields):
++            items = [v.fields[index][1] for v in values]
++            if any(isinstance(v,Uninit) for v in items):
++                merged = Uninit(items[0].kind)
++            else:
++                merged = join(items)
++            fields.append((name,merged))
++        return Record(values[0].kind,tuple(fields))
+     if not values or any(value.kind != values[0].kind for value in values):
+         raise Unsupported('incompatible value join')
+     return bounded(values[0].kind, min(value.low for value in values), max(value.high for value in values))
+@@ -101,8 +124,14 @@
+     # Parsing aid only. size_t values are separately restricted above; this
+     # synthetic declaration is not used to infer the compiler's actual width.
+     tree = CParser().parse('typedef unsigned long size_t;\n' + code)
+-    functions = {}
++    functions = FunctionTable()
+     for node in tree.ext[1:]:
++        if (isinstance(node,c_ast.Decl) and node.name is None
++                and isinstance(node.type,c_ast.Struct) and node.type.name and node.type.decls):
++            if node.quals or node.storage or node.funcspec or node.type.name in functions.records:
++                raise Unsupported('duplicate or decorated record definition')
++            functions.records[node.type.name] = node.type
++            continue
+         if not isinstance(node, c_ast.FuncDef) or node.decl.name in functions:
+             raise Unsupported('globals, typedefs, prototypes or duplicate definitions')
+         if node.decl.storage not in ([], ['static']) or node.decl.funcspec:
+@@ -137,6 +166,9 @@
+         self.return_effects = None
+         self.readonly_arrays = set()
+         self.effect_reached = set()
++        self.record_definitions = {f'record:global:{name}':node
++                                   for name,node in getattr(functions,'records',{}).items()}
++        self.record_layouts = {}
+ 
+     def tick(self):
+         self.work += 1
+@@ -150,12 +182,24 @@
+ 
+     def joined(self, values):
+         result = join(values)
++        if isinstance(result,Record):
++            if self.exact:
++                raise Unsupported('aggregate witness path unsupported')
++            return result
+         if self.exact and result.low != result.high:
+             raise Unsupported('inexact witness path')
+         return result
+ 
+     def type_names(self, typ):
+         ast = self.ast
++        if isinstance(typ,ast.TypeDecl) and isinstance(typ.type,ast.Struct):
++            if typ.quals or typ.type.decls:
++                raise Unsupported('qualified or inline record type')
++            local = f'record:{self.stack[-1]}:{typ.type.name}' if self.stack else ''
++            key = local if local in self.record_definitions else f'record:global:{typ.type.name}'
++            if key not in self.record_definitions:
++                raise Unsupported('undefined record type')
++            return key
+         # A const-qualified scalar is an ordinary value that the compiler
+         # forbids writing; no other qualifier is modelled.
+         if (not isinstance(typ, ast.TypeDecl) or typ.quals not in ([], ['const'])
+@@ -168,6 +212,10 @@
+             return 'long'
+         if names == ['size_t']:
+             return 'size_t'
++        if names in (['unsigned','long'],['unsigned','long','int']):
++            return 'unsigned long'
++        if names in (['unsigned','long','long'],['unsigned','long','long','int']):
++            return 'unsigned long long'
+         raise Unsupported('unsupported scalar type')
+ 
+     def scalar_type(self, declaration):
+@@ -179,9 +227,25 @@
+ 
+     def read(self, name, env):
+         value = env.get(name)
+-        if not isinstance(value, Bounds):
++        if not isinstance(value, (Bounds,Record)):
+             raise Unsupported('uninitialized or non-scalar read')
+         return value
++
++    def new_record(self, kind):
++        if kind not in self.record_layouts:
++            definition = self.record_definitions[kind]
++            if not 1 <= len(definition.decls) <= MAX_STATES:
++                raise Unsupported('record field capacity')
++            fields = []
++            for field in definition.decls:
++                if field.bitsize is not None or field.name in {n for n,_ in fields}:
++                    raise Unsupported('bitfield or duplicate record member')
++                member_kind = self.scalar_type(field)
++                if member_kind not in (*INTEGER_KINDS,'size_t'):
++                    raise Unsupported('unsupported record member type')
++                fields.append((field.name,Uninit(member_kind)))
++            self.record_layouts[kind] = tuple(fields)
++        return Record(kind,self.record_layouts[kind])
+ 
+     def null_constant(self, node):
+         ast = self.ast
+@@ -232,7 +296,20 @@
+                     return self.value('int', int(result), int(result))
+         if isinstance(node, ast.ID):
+             return self.read(node.name, env)
++        if isinstance(node,ast.StructRef) and node.type == '.' and isinstance(node.field,ast.ID):
++            record = ev(node.name)
++            if not isinstance(record,Record):
++                raise Unsupported('member read on non-record')
++            member = dict(record.fields).get(node.field.name)
++            if not isinstance(member,Bounds):
++                raise Unsupported('unknown or uninitialized record member')
++            return member
+         if isinstance(node, ast.Constant):
++            unsigned = re.fullmatch(r'(0|[1-9][0-9]*)([uU][lL]{1,2}|[lL]{1,2}[uU])',node.value)
++            if node.type in ('unsigned long int','unsigned long long int') and unsigned:
++                kind = 'unsigned long long' if unsigned.group(2).lower().count('l') == 2 else 'unsigned long'
++                value = int(unsigned.group(1))
++                return self.value(kind,value,value)
+             if node.type == 'char' and re.fullmatch("'[0-9]'", node.value):
+                 value = ord(node.value[1])
+                 return self.value('int', value, value)
+@@ -251,7 +328,7 @@
+             return self.expr(ast.ArrayRef(node.expr, ast.Constant('int','0')), env, depth + 1)
+         if isinstance(node, ast.Cast):
+             kind = self.type_names(node.to_type.type)
+-            if kind not in (*INTEGER_KINDS, 'size_t'):
++            if kind not in (*INTEGER_KINDS, 'size_t', *UNSIGNED_LIMITS):
+                 raise Unsupported('unsupported cast')
+             value = ev(node.expr)
+             # Narrowing outside the target is implementation-defined, not
+@@ -477,14 +554,20 @@
+         if (node.quals or node.storage or node.funcspec or node.type.dim_quals
+                 or not isinstance(node.type.dim, ast.Constant)
+                 or not isinstance(node.type.type, ast.TypeDecl) or node.type.type.quals
+-                or not isinstance(node.type.type.type, ast.IdentifierType)
+-                or node.type.type.type.names not in (['int'], ['char'])):
++                or not isinstance(node.type.type.type, (ast.IdentifierType,ast.Struct))):
+             raise Unsupported('unsupported array declaration')
+-        kind = node.type.type.type.names[0]
++        kind = ('char' if isinstance(node.type.type.type,ast.IdentifierType)
++                and node.type.type.type.names == ['char'] else self.type_names(node.type.type))
++        if kind not in ('int','char') and not kind.startswith('record:'):
++            raise Unsupported('unsupported array element')
+         extent = self.expr(node.type.dim, env)
+         if extent.low != extent.high or not 1 <= extent.low <= MAX_ARRAY:
+             raise Unsupported('array capacity or nonconstant extent')
+         cells = [None] * extent.low
++        if kind.startswith('record:'):
++            if node.init is not None:
++                raise Unsupported('record array initializer not modeled')
++            cells = [self.new_record(kind)] * extent.low
+         if node.init is not None:
+             if not isinstance(node.init, ast.InitList) or len(node.init.exprs) > len(cells):
+                 raise Unsupported('unsupported initializer')
+@@ -554,6 +637,20 @@
+ 
+     def assign(self, lvalue, value, env):
+         ast = self.ast
++        if isinstance(lvalue,ast.StructRef) and lvalue.type == '.' and isinstance(lvalue.field,ast.ID):
++            record = self.expr(lvalue.name,env)
++            if not isinstance(record,Record) or lvalue.field.name not in dict(record.fields):
++                raise Unsupported('unknown record member assignment')
++            old = dict(record.fields)[lvalue.field.name]
++            member = self.value(old.kind,value.low,value.high)
++            updated = Record(record.kind,tuple((name,member if name==lvalue.field.name else val)
++                                               for name,val in record.fields))
++            return self.assign(lvalue.name,updated,env)
++        if isinstance(lvalue,ast.ID) and isinstance(env.get(lvalue.name),Record):
++            if not isinstance(value,Record) or value.kind != env[lvalue.name].kind:
++                raise Unsupported('incompatible record assignment')
++            env[lvalue.name] = value
++            return
+         if isinstance(lvalue, ast.UnaryOp) and lvalue.op == '*':
+             return self.assign(ast.ArrayRef(lvalue.expr, ast.Constant('int','0')), value, env)
+         if isinstance(lvalue, ast.ID) and isinstance(env.get(lvalue.name), (Bounds, Uninit)):
+@@ -566,9 +663,13 @@
+                 raise Unsupported('write through const array parameter')
+             cells, low, high = self.array_access(lvalue, env)
+             kind = env[lvalue.name.name].kind
++            if kind.startswith('record:'):
++                if not isinstance(value,Record) or value.kind != kind:
++                    raise Unsupported('incompatible record array assignment')
+             if kind == 'char' and not -128 <= value.low <= value.high <= 127:
+                 raise Unsupported('char conversion outside portable range')
+-            value = self.value('int', value.low, value.high)
++            if not kind.startswith('record:'):
++                value = self.value('int', value.low, value.high)
+             cells = list(cells)
+             for index in range(low, high + 1):
+                 # Non-singleton writes cannot establish initialization and
+@@ -716,6 +817,14 @@
+                 raise Unsupported('allocated storage escapes block without cleanup')
+             return [{name: value for name, value in state.items() if name in prior} for state in states], values
+         if isinstance(node, ast.Decl):
++            if node.name is None and isinstance(node.type,ast.Struct) and node.type.name and node.type.decls:
++                if node.quals or node.storage or node.funcspec or not self.stack:
++                    raise Unsupported('decorated local record')
++                key = f'record:{self.stack[-1]}:{node.type.name}'
++                if key in self.record_definitions and self.record_definitions[key] is not node.type:
++                    raise Unsupported('shadowed record tag')
++                self.record_definitions[key] = node.type
++                return [env],[]
+             if node.name in env:
+                 raise Unsupported('shadowed declaration')
+             if (isinstance(node.type,ast.PtrDecl) and isinstance(node.init,ast.FuncCall)
+@@ -730,6 +839,12 @@
+                 self.declare_array(node, env)
+             else:
+                 kind = self.scalar_type(node)
++                if kind.startswith('record:'):
++                    value = self.new_record(kind) if node.init is None else self.expr(node.init,env)
++                    if not isinstance(value,Record) or value.kind != kind:
++                        raise Unsupported('incompatible record initializer')
++                    env[node.name] = value
++                    return [env],[]
+                 if node.init is None:
+                     env[node.name] = Uninit(kind)
+                 else:
+@@ -882,6 +997,8 @@
+             values = [s[name] for s in states]
+             if all(isinstance(v, Bounds) for v in values):
+                 merged[name] = self.joined(values)
++            elif all(isinstance(v,Record) for v in values):
++                merged[name] = self.joined(values)
+             elif all(isinstance(v, (Bounds, Uninit)) for v in values) and len({v.kind for v in values}) == 1:
+                 # Assigned on some paths only: still indeterminate afterwards.
+                 merged[name] = Uninit(values[0].kind)
+--- test_v6.py
++++ test_v6.py
+@@ -231,7 +231,7 @@
+         results = [inspect(row) for row in rows]
+     assert sum('oracle_fail' in row['statuses'] for row in results) == 6
+     complete = [(row['key'], root['function']) for row in results for root in row['roots'] if 'return_bounds' in root]
+-    assert len(complete) == 244
++    assert len(complete) == 246
+     # New proofs cannot erase a genuine defect or lose a prior proven root.
+     keys = {key[:12] for key, _name in complete}
+     assert '2031370e4c5e' not in keys
+--- /dev/null
++++ test_record_state.py
+@@ -0,0 +1,75 @@
++import pytest
++from test_state_proof import prove
++from test_v6 import evidence
++
++SAFE='int f(int x) {struct S {int a; int b;}; struct S s; s.a=3; s.b=4; struct S t=s; return t.a+t.b;}'
++
++def test_initialized_value_copy():
++    assert prove(SAFE,'f')['return_bounds'] == [7,7]
++
++@pytest.mark.parametrize('old,new', [('s.b=4;',''),('t.a+t.b','t.c'),('s.a=3;','s.a=2147483647;')])
++def test_bad_record_twins_decline(old,new):
++    assert prove(SAFE.replace(old,new),'f') is None
++
++def test_global_definition_is_not_global_mutable_storage():
++    assert prove('struct S {int a;}; int f(int x) {struct S s;s.a=3;return s.a;}','f')['return_bounds']==[3,3]
++    assert prove('struct S {int a;}; struct S s; int f(int x) {s.a=3;return s.a;}','f') is None
++
++def test_record_array_fields_initialize_separately():
++    code='struct S {int a;int b;}; int f(int x) {struct S s[2];s[0].a=3;return s[0].a;}'
++    assert prove(code,'f')['return_bounds']==[3,3]
++    assert prove(code.replace('return s[0].a','return s[0].b'),'f') is None
++    assert prove(code.replace('return s[0].a','return s[1].a'),'f') is None
++
++def test_record_array_weak_write_does_not_initialize_all_cells():
++    code='struct S {int a;}; int f(int x) {int k=((x%2)+2)%2;struct S s[2];s[k].a=3;return s[0].a;}'
++    assert prove(code,'f') is None
++
++def test_record_out_of_bounds_declines():
++    code='struct S {int a;}; int f(int x) {struct S s[2];s[2].a=3;return 0;}'
++    assert prove(code,'f') is None
++
++def test_actual_structure_sort():
++    code=evidence('721803bf27af')
++    assert prove(code,'f_71117') is not None
++    assert prove(code.replace('a[j-1].v > key.v','a[j+6].v > key.v'),'f_71117') is None
++
++def test_actual_structure_conversion_classifier():
++    code=evidence('d276d9da468b')
++    assert prove(code,'f_12888') is not None
++    assert prove(code.replace('recs[i].value =','recs[i+6].value ='),'f_12888') is None
++
++def test_positive_unsigned_cast_is_value_preserving():
++    code='int f(long x) {if(x<0L)return 0; unsigned long long w=(unsigned long long)x; if(w>255ULL)return 1;return 2;}'
++    assert prove(code,'f')['return_bounds'] == [0,2]
++
++def test_nonzero_unsigned_literal_is_never_a_null_pointer_constant():
++    from src.verification import forced_edge_state as state
++    p=state.StateProof({})
++    assert p.null_constant(p.ast.Constant('unsigned long long int','7ULL')) is False
++    assert p.null_constant(p.ast.Constant('int','0')) is True
++
++def test_unsigned_wrap_and_negative_mixed_comparison_still_decline():
++    assert prove('int f(int x) {unsigned long long w=18446744073709551615ULL;w++;return 0;}','f') is None
++    assert prove('int f(long x) {unsigned long long w=(unsigned long long)x;return w>255ULL;}','f') is None
++    assert prove('int f(int x) {unsigned long long w=255ULL;return x<w;}','f') is None
++
++def test_incompatible_struct_types_and_layouts_decline():
++    code='struct A {int x;};struct B {int x;};int f(int x) {struct A a;struct B b;b.x=1;a=b;return a.x;}'
++    assert prove(code,'f') is None
++    assert prove('int f(int x) {struct S {int x:3;};struct S s;s.x=1;return s.x;}','f') is None
++    assert prove('union S {int x;long y;};int f(int x) {union S s;s.x=1;return s.x;}','f') is None
++
++def test_weak_field_overwrite_preserves_all_previous_values():
++    code='int f(int x) {struct S {int v;};struct S s[2];s[0].v=2;s[1].v=4;int i=((x%2)+2)%2;s[i].v=8;return s[0].v;}'
++    assert prove(code,'f')['return_bounds'] == [2,8]
++
++def test_struct_value_paths_join_without_losing_uninitialized_members():
++    code='int f(int x) {struct S {int a;int b;};struct S s;s.a=1;if(x)s.b=2;return s.b;}'
++    assert prove(code,'f') is None
++
++def test_array_of_records_budget_remains_bounded():
++    from unittest.mock import patch
++    from src.verification import forced_edge_state as state
++    with patch.object(state,'MAX_ARRAY',2):
++        assert prove(evidence('721803bf27af'),'f_71117') is None
+--- gap_ledger.py
++++ gap_ledger.py
+@@ -14,13 +14,15 @@
+ 
+ BLOCKER_REASON = {
+     'globals, typedefs, prototypes or duplicate definitions':
+-        'heap linked-list, struct or typedef program: pointer/aggregate state is outside the pure scalar/array proof',
++        'unsupported globals, enum/typedef/prototype declarations or duplicate definitions; simple named record definitions are now modeled',
+     'parse error':
+-        'pycparser cannot parse the compiler-active text (thread-local, attributes or non-C89 syntax); no proof attempted',
++        'unresolved type names or unsupported syntax in saved compiler-active text; consult the exact parse detail, no proof attempted',
+     'unsupported array declaration':
+         'char buffer filled by snprintf: library call and char arithmetic are not modelled',
+     'unsupported scalar declaration':
+-        'malloc-backed pointer, pointer parameter, local struct or enum declaration: not modelled',
++        'pointer, enum or other declarator outside supported owned int-buffer and value-record contracts',
++    'unsupported scalar type':
++        'type outside modeled signed scalar and checked unsigned-conversion subset',
+     'uninitialized or non-scalar read':
+         'array passed by pointer to a helper: caller storage mutation is not modelled',
+     'array index not proven in bounds':

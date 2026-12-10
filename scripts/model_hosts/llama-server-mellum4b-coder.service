@@ -1,0 +1,18 @@
+[Unit]
+Description=llama.cpp Mellum-4b-base Q6_K completion (hp, serves maple over the wired 192.0.2.1/24 link)
+After=network-online.target
+ConditionPathExists=%h/.local/share/localAgent/models/mellum4b/Mellum-4b-base-Q6_K.gguf
+
+[Service]
+Type=simple
+WorkingDirectory=%h/.local/share/localAgent
+Environment=CUDA_VISIBLE_DEVICES=0
+Restart=on-failure
+RestartSec=10
+UMask=0077
+ExecStart=%h/.local/share/localAgent/runtime/llama.cpp-b10950/build-localAgent-cuda13.4/bin/llama-server --model %h/.local/share/localAgent/models/mellum4b/Mellum-4b-base-Q6_K.gguf --alias mellum-4b --host 192.0.2.2 --port 18086 --api-key-file %h/.config/modelwire/hp-coder.key --ctx-size 8192 --parallel 1 --n-gpu-layers 999 --flash-attn on --cache-type-k q8_0
+StandardOutput=append:%h/.local/share/localAgent/logs/llama-server-mellum4b.log
+StandardError=append:%h/.local/share/localAgent/logs/llama-server-mellum4b.log
+
+[Install]
+WantedBy=default.target

@@ -1,0 +1,37 @@
+{
+  "schema_version": 1,
+  "status": "development_candidate",
+  "python_version": "3.12.14",
+  "target_triple": "x86_64-unknown-linux-gnu",
+  "provider": "astral-sh/python-build-standalone",
+  "release": "20260901",
+  "source_commit": "4bb01f09aaf362c71e891be4a41cb6d6ddf830b3",
+  "interpreter": "python/bin/python3.12",
+  "module_entrypoints_required": true,
+  "runtime_archive": {
+    "filename": "cpython-3.12.14+20260901-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz",
+    "bytes": 34143368,
+    "sha256": "72748da13197c1fb161e3afeef20a6a385ff24f2165e6e2758e47008e7faba4c",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.12.14%2B20260901-x86_64-unknown-linux-gnu-install_only_stripped.tar.gz"
+  },
+  "full_build_archive": {
+    "filename": "cpython-3.12.14+20260901-x86_64-unknown-linux-gnu-pgo+lto-full.tar.zst",
+    "bytes": 111871908,
+    "sha256": "f2e7bf187eaa66f88432b13cc560528c328b51d452de2fd0875561c82f7168e7",
+    "url": "https://github.com/astral-sh/python-build-standalone/releases/download/20260901/cpython-3.12.14%2B20260901-x86_64-unknown-linux-gnu-pgo%2Blto-full.tar.zst"
+  },
+  "supplement_source": {
+    "filename": "zlib-ng-2.2.4.tar.gz",
+    "bytes": 2415819,
+    "sha256": "00bbd88709bc416cb96160ab61d3e1c8f76e106799af7328d0fe434dc7dd5004",
+    "url": "https://github.com/python/cpython-source-deps/archive/refs/tags/zlib-ng-2.2.4.tar.gz",
+    "notice_member": "cpython-source-deps-zlib-ng-2.2.4/LICENSE.md",
+    "notice_bytes": 867,
+    "notice_sha256": "6c9f0d975b41afaa34d22f55bb8986ce69e5cb7ad327cb2b28820cd425edf5ee",
+    "supplements_metadata_reference": "licenses/LICENSE.zlib-ng.txt"
+  },
+  "dependency_lock": {
+    "path": "requirements-linux-x86_64-cpu.lock",
+    "sha256": "b18d03e5482661ceb0a883d731ef78791def5d60fa7ce69ff1297648b839e08c"
+  }
+}
